@@ -1,186 +1,249 @@
-# RustDesk 自建服务器客户端 · 打包作业手册
+# RustDesk 自建客户端打包手册
 
-> **本文档的用途**：交给 AI，让它从零打出内置指定服务器的 RustDesk 客户端安装包。
-> **执行者假设**：能跑 bash、有 GitHub CLI 且已登录、有写权限的目标仓库。
-> **上次成功基线**：上游 `rustdesk/rustdesk` **1.5.3**（commit `95cca3f661f635b3cc85c04935fe8d96d8f432ef`），四平台产物全部验证通过。详见第 12 节。
->
-> ⚠️ **行号会随上游变动。所有补丁都以「锚点字符串」定位，动手前必须先跑第 3.0 节的锚点自检。任一锚点失配就停下来重读上下文，不要盲套。**
+用途：把本文件交给 AI，在本机只准备源码与 GitHub 配置，使用 GitHub Actions 编译 Windows、macOS、Android、Linux 客户端，内置用户指定的服务器。不需要保留上次的本地源码、临时文件或安装包。
 
----
+本手册不包含用户账号、真实服务器地址、公钥或构建记录。代码中的官方公钥属于上游源码，不是用户公钥；服务器示例统一使用保留域名 `example.com`。
 
-## 0. 总执行清单
+## 0. 执行边界与顺序
 
-按顺序做，每步都有对应的详细章节。**不要跳步，尤其是 T3 和 T9。**
+1. 确认服务器参数、目标仓库及可见性、版本策略、签名需求和 GitHub 写操作授权。
+2. 检查工具，查询 Release，固定所选 tag、主仓库 commit 和 submodule commit。
+3. 在新临时目录拉取源码，先阅读原始调用链，再导出完整已跟踪文件并内联 hbb_common。
+4. 按第 4 节修改源码与工作流；上游变化时重新分析，不直接套旧行号或强行匹配旧字符串。
+5. 准备新仓库或现有仓库的独立克隆，核对完整索引、未改文件及补丁差异。
+6. 经授权提交、推送、配置 Secrets、触发工作流；核对本次 run 的 commit 和状态。
+7. 按风险选择验证范围，交付对应架构安装包及验收步骤。
 
-| # | 任务 | 章节 | 产出/判据 |
-|---|---|---|---|
-| T1 | 向用户问齐 5 个输入值，校验公钥格式 | 1 | 5 个值到手，公钥校验脚本输出 `OK` |
-| T2 | 检查本机环境与 gh 权限 | 2 | `gh auth status` 含 `repo` + `workflow` |
-| T3 | 判断是首次建仓还是更新已有仓库 | 5.0 | 明确走 5.2 还是 5.3 |
-| T4 | 拉上游 + 内联 submodule + **跑锚点自检** | 3.0 / 5.2①-③ | 9 项锚点全部命中期望值 |
-| T5 | 打 9 处补丁、删 3 个文件 | 3.1–3.4 | `diff -rq` 结果与 12 节一致 |
-| T6 | **补回被 `.gitignore` 吞掉的文件** | 5.4 | 「仍缺失」只剩 `flutter-ci.yml`，「多出」为空 |
-| T7 | YAML 校验 → 提交 → 推送 → 核对远端 | 5.2⑤-⑧ / 5.5 | 全部 `OK`，无 `MISMATCH` |
-| T8 | 设 3 个 Secret，确认仓库设置 | 4 | `gh secret list` 显示 3 项 |
-| T9 | 触发构建，**立刻确认 job 数 > 0** | 6 | `total_count` ≈ 29，不是 `startup_failure` |
-| T10 | 监控到结束 | 6 | 27 success + 2 skipped（flatpak 可能失败，见 10 节） |
-| T11 | 按分级策略验证产物 | 7.0 | 选定 T0/T1/T2 并执行 |
-| T12 | 交付：告知该下哪个文件 + 安装注意事项 + 干净测试步骤 | 8 / 9 | 用户能自行完成验收 |
+不要本地编译完整客户端，不改服务器部署，不放宽仓库默认 Token 权限，不改全局 Git 配置，不改写历史，不自动删除 Release、Artifacts 或用户旧配置。没有明确提交、推送和触发授权时，完成本地准备后停止。
 
-**任何一步失败都不要继续往下走**，先按第 10 节故障速查定位。锚点自检（T4）失配时**必须向用户报告并等待指示，不要自行猜测新补丁**。
+本手册命令分阶段执行，不是可以整篇一次粘贴执行的脚本。所有 bash 代码块使用同一个 Bash 会话；在 macOS/Linux 或具备等价工具的环境执行。路径变量必须是本次创建的目录，不复用旧 `/tmp/rd`。
 
-### 0.1 占位符对照表
+## 1. 哪些仓库需要处理
 
-全文所有 `<尖括号>` 都是占位符，执行前必须替换。同一概念全文只用一种写法：
-
-| 占位符 | 含义 | 从哪来 |
+| 仓库 | 作用 | 本任务是否修改 |
 |---|---|---|
-| `<GH_OWNER>` | GitHub 用户名 | `gh api user --jq .login` |
-| `<REPO>` | 产物仓库名 | 自定，见 5.0 |
-| `<noreply邮箱>` | GitHub noreply 邮箱 | `gh api user/emails --jq '.[]\|select(.email\|endswith("users.noreply.github.com"))\|.email'` |
-| `<域名>` | 用户的服务器域名 | 第 1 节问用户 |
-| `<公钥>` | 用户的 44 字符 Ed25519 公钥 | 第 1 节问用户 |
-| `<ver>` | 上游版本号，如 `1.5.3` | `grep '^version' Cargo.toml` |
-| `<上游克隆目录>` | 上游克隆路径 | 全文统一用 `/tmp/rd/upstream` |
-| `<仓库工作树>` | 打补丁并推送的工作树 | 5.2 流程是 `/tmp/rd/build`，5.3 流程是克隆出的 `work/` |
-| `<卷名>` | macOS dmg 挂载后的卷名 | `ls /Volumes/`，形如 `rustdesk-<ver>-<arch>` |
-| `<arch>` | 架构后缀 | `x86_64` / `aarch64` / `armv7` |
-| `<RID>` | workflow run id | 第 6 节的取法 |
-| `<上面查到的size>` / `<期望大小>` | 资产字节数 | `gh api .../releases/tags/nightly` 的 `size` 字段 |
-| `<域名片段>` | 域名中用于模糊匹配的一小段，如 `xiaobai` 之于 `rd.xiaobai.com` | 从 `<域名>` 里截一段独特的 |
-| `<该平台的 librustdesk.so / .dll / .dylib 路径>` | 仅 7.0.1 可选增强用 | 见 7.3–7.6 各平台给出的实际路径 |
+| https://github.com/rustdesk/rustdesk | 官方 Rust + Flutter 客户端及 Actions | 拉取选定版本，在用户的独立产物仓库中修改副本；不向官方仓库写入 |
+| https://github.com/rustdesk/hbb_common | 主仓库固定的公共库 submodule | 使用主仓库 gitlink 指定的 commit，内联到 `libs/hbb_common` 后修改两个源码文件；不另建公共库仓库 |
+| https://github.com/lejianwen/rustdesk-server | hbbs/hbbr 与集成镜像部署参考 | 只核对服务端参数、端口和反代；已有服务正常时不需要重新部署或修改 |
+| https://github.com/lejianwen/rustdesk-api | 登录、设备管理等 API 及集成部署参考 | 只核对对外 API 地址与兼容性；不因打客户端包自动升级后端 |
 
-**不是占位符**（不要替换）：`RwLock<String>` 等 Rust 泛型、`<host>` 出现在优先级链描述里表示"主机部分"、`$R` / `$RID` / `$F` / `$B` / `$WT` 等是 shell 变量。
+集成镜像 `lejianwen/rustdesk-server-s6:latest` 的常规 ID 端口为 21116，中继为 21117，API 为 21114。以用户实际部署为准；latest 是可变标签，不代表已验证未来所有客户端与后端组合。
 
----
+普通独立仓库加内联 hbb_common，可以避免维护第二仓库和 gitlink 补丁。本流程不依赖 fork；不要把此前某次 fork 的 403 推断为永久账号限制。
 
-## 1. 需要人提供的输入
+## 2. 输入、隐私与本机环境
 
-AI 无法自行获取，**开工前必须问齐**：
+### 2.1 用户确认的内容
 
-| 变量 | 含义 | 示例（占位，非真实值） | 谁提供 / 怎么取 |
-|---|---|---|---|
-| `GH_OWNER` | GitHub 用户名 | `your-gh-user` | AI 自取：`gh api user --jq .login` |
-| `REPO` | 产物仓库名 | `rustdesk-selfhost` | AI 自定；用 5.0 判断是否已存在 |
-| `RENDEZVOUS_SERVER` | ID/信令服务器 | `rd.example.com:21116` | **问用户**。建议带端口，理由见 4.1 |
-| `RS_PUB_KEY` | 服务端 Ed25519 **公钥** | 44 字符 base64，形如 `OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=`（这是 RustDesk **官方**公钥，仅用于示范格式） | **问用户**，让其在服务器上执行下方命令后把输出贴过来 |
-| `API_SERVER` | API 地址 | `https://rd.example.com` | **问用户**。反代到容器 21114 的那个对外地址 |
+| 项目 | 要求 |
+|---|---|
+| ID/信令服务器 | 主机:端口，如 `rd.example.com:21116`；不是 HTTP URL |
+| 服务端公钥 | 实际 hbbs 使用的 `id_ed25519.pub`；不需要私钥 `id_ed25519` |
+| 对外 API 地址 | 完整 HTTP(S) URL，如 `https://rd.example.com`；反代场景填对外地址，不擅自加 21114 |
+| 中继服务器 | 确认 hbbs 下发的是客户端可达地址；同主机 21117 只是常见部署，不是通用保证 |
+| WebSocket | 是否需要；需要时反代必须支持 `/ws/id` 和 `/ws/relay` 升级连接，TLS 与端口也要正确 |
+| 目标仓库与可见性 | 用户自己的专用产物仓库；公开或私有由隐私和额度决定 |
+| 版本策略 | 默认最新正式 Release；接受预发布或开发分支时必须明确说明 |
+| 签名与更新 | 是否要求 Windows 可信签名、macOS Developer ID/公证、Android 稳定签名覆盖升级 |
 
-用户取公钥的命令（**AI 跑不了，必须由用户在其服务器上执行**）：
+用户可在服务器执行以下命令取公钥，先替换实际运行 hbbs 的容器名。该路径适用于本集成镜像的常见部署，其他布局先查实际挂载目录：
 
 ```bash
-docker exec $(docker ps -qf ancestor=lejianwen/rustdesk-server-s6:latest) cat /data/id_ed25519.pub
+docker exec '实际容器名' cat /data/id_ed25519.pub
 ```
 
-**不需要**中继服务器地址——客户端会从 ID 服务器端口 +1 自动推导（`src/rendezvous_mediator.rs` 的 `get_relay_server()` 第三级兜底），或由 hbbs 下发。全仓无官方 relay 兜底。
+公钥常见为 44 字符标准 Base64，解码后 32 字节。格式正确不证明与服务器私钥匹配，应与实际服务器文件核对。非空错误公钥不会因格式错误自动回落到官方公钥。
 
-**如果用户说"和上次一样"**：上次的值无法从 Secret 读回（GitHub 只写不可读），必须让用户重新提供，或从上次交付的安装包里 `strings` 出来核对。
+已有仓库且用户确认参数未变时，可以保留已有 Secrets，不必每次重设。但 gh secret list 只能验证名称和更新时间，不能证明原值正确；重建仓库、改参数或怀疑配置错误时重新取得并设置。
 
-### 1.1 公钥格式校验（必做，填错会静默回落官方公钥）
+### 2.2 工具与权限
 
-```bash
-python3 -c "
-import base64
-k='粘贴公钥'
-assert len(k)==44, f'长度 {len(k)}，应为 44（88 字符是私钥，用错了）'
-assert k==k.strip(), '含首尾空白，会导致 base64 解码失败并静默回落官方公钥'
-assert k.endswith('=') and not k.endswith('=='), '结尾应为单个 ='
-raw=base64.b64decode(k, validate=True)
-assert len(raw)==32, f'解码后 {len(raw)} 字节，应为 32'
-print('OK 合法 Ed25519 公钥')
-"
-```
+必需：Git、已登录的 GitHub CLI、Python 3、Bash。校验工作流还需 PyYAML；缺少时按下一节在临时虚拟环境安装，不改系统 Python。Git 需要支持 `--pathspec-from-file` 和 `--pathspec-file-nul`。
 
----
-
-## 2. 本机环境要求
-
-| 工具 | 用途 | 检查命令 | 必需 |
-|---|---|---|---|
-| `gh` (GitHub CLI) | 建仓、设 Secret、触发构建、取产物 | `gh --version` | ✅ |
-| `git` | 本地提交推送 | `git --version` | ✅ |
-| `python3` + `pyyaml` | YAML 校验、文件清单比对 | `python3 -c "import yaml"`；缺则 `pip3 install --user pyyaml` | ✅ |
-| `curl` | 断点续传下载产物 | `curl --version` | ✅ |
-| `strings` / `unzip` / `ar` | 验证产物 | — | ✅ |
-| `codesign` / `hdiutil` | 验证 macOS 签名（仅 macOS 本机有） | — | 验 macOS 时需要 |
-
-### 2.1 gh 权限检查
+不需要本机 Rust、Flutter、Android SDK 或 Visual Studio；由选定版本的 Actions 安装。只有下载验证时才需要解包工具；macOS 签名检查需要 Mac 上的 codesign、hdiutil、plutil。
 
 ```bash
+set -euo pipefail
+git --version
+gh --version
+python3 --version
 gh auth status
 ```
 
-**Token scopes 必须包含 `repo` 和 `workflow`。** 缺 `workflow` 会导致无法通过 API 修改 `.github/workflows/*.yml`（报 `refusing to allow an OAuth App to create or update workflow`）。补齐：
+GitHub OAuth/classic token 的常见需求是 repo 和 workflow；明确报 workflow scope 不足时可执行：
 
 ```bash
 gh auth refresh -h github.com -s repo,workflow
 ```
 
-### 2.2 两个必须用内联 `-c` 绕开的本机配置问题
+细粒度 Token、组织策略及 SSO 按实际权限检查，不能用上述 scope 列表代替。不要打印、落盘或手动拼接 gh auth token。
 
-**不要修改用户的全局 git 配置**，用内联参数：
+公开仓库的源码、日志、Release、Artifacts、部分缓存可能暴露信息；内置地址和公钥可以从安装包提取。Secrets 不支持通过管理 API 读回，但获授权的工作流可以使用它们，日志掩码不是绝对防泄漏措施。不得将私钥或凭据内置进客户端。
 
-```bash
-# 问题 A：credential.helper 可能为空，HTTPS push 会卡在交互式认证
-git -c credential.helper='!gh auth git-credential' push origin master
+私有仓库也能构建，但需检查当前 Actions 分钟数、存储、预算和组织政策。公开仓库标准托管 runner 通常免计算费用，不代表存储、时长、并发或所有 runner 无限制。不固化价格，也不把删除产物当作撤回已泄漏信息的方式。
 
-# 问题 B：全局 user.email 可能是工作邮箱，提交到公开仓库会永久泄露
-# noreply 邮箱从这里取：
-gh api user/emails --jq '.[]|select(.email|endswith("users.noreply.github.com"))|.email'
-git -c user.name="<GH_OWNER>" -c user.email="<noreply邮箱>" commit -m "..."
-```
+### 2.3 初始化本次变量
 
-先检查现状：
-```bash
-git config --global --get credential.helper   # 空 → 必须用内联 helper
-git config --global --get user.email          # 若是工作邮箱 → 必须用内联 identity
-```
-
-### 2.3 网络注意
-
-GitHub Release / Artifact 的大文件下载**可能被中间层截断**（实测在 20MB 整边界断流，报 `stream error: PROTOCOL_ERROR`）。**永远用断点续传 + digest 校验**，见 7.1。
-
-⚠️ **不要并发跑多个续传任务写同一个文件**，会互相写坏（文件变得比目标还大）。
-
----
-
-## 3. 打补丁
-
-### 3.0 锚点自检（第一步，必做）
-
-拉取上游后立刻跑：
+AI 将示例值替换为用户确认的值。MANUAL 指向用户保留的本手册，不得写成上次临时路径。不要开启 set -x，不在文档或提交里记录真实服务器值。
 
 ```bash
-cd <上游克隆目录>
-git submodule update --init --depth 1 libs/hbb_common
-
-echo "① PROD_RENDEZVOUS_SERVER: $(grep -c 'pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new("".to_owned());' libs/hbb_common/src/config.rs)"
-echo "② RS_PUB_KEY:             $(grep -c 'pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";' libs/hbb_common/src/config.rs)"
-echo "③ websocket api_server:   $(grep -c 'let api_server = Config::get_option("api-server");' libs/hbb_common/src/websocket.rs)"
-echo "④ get_api_server_ 锚点:   $(grep -c 'let s0 = get_custom_rendezvous_server(custom);' src/common.rs)"
-echo "⑤ SIGN_BASE_URL:          $(grep -c 'SIGN_BASE_URL: "\${{ secrets.SIGN_BASE_URL }}-2"' .github/workflows/flutter-build.yml)"
-echo "⑥ run-on-arch 处数:       $(grep -c 'uses: rustdesk-org/run-on-arch-action' .github/workflows/flutter-build.yml)"
-echo "⑦ env+setup 模式处数:     $(python3 -c "s=open('.github/workflows/flutter-build.yml').read(); print(s.count('          githubToken: \${{ github.token }}\n          setup: |\n'))")"
-echo "⑧ create unsigned dmg:    $(grep -c 'name: create unsigned dmg' .github/workflows/flutter-build.yml)"
-echo "⑨ build.py 拷 service:    $(grep -c 'cp -rf ../target/release/service' build.py)"
+REPO='rustdesk-selfhost'
+MANUAL='/absolute/path/to/retained-manual.md'
+GH_OWNER=$(gh api user --jq .login)
+GH_ID=$(gh api user --jq .id)
+R="$GH_OWNER/$REPO"
+GIT_EMAIL="$GH_ID+$GH_OWNER@users.noreply.github.com"
+ROOT=$(mktemp -d "${TMPDIR:-/tmp}/rustdesk-build.XXXXXX")
+UP="$ROOT/upstream"
+TREE="$ROOT/tree"
+WT="$ROOT/work"
+export ROOT UP TREE WT MANUAL R
+if ! python3 -c 'import yaml'; then
+  python3 -m venv "$ROOT/verify-venv"
+  "$ROOT/verify-venv/bin/python" -m pip install PyYAML
+  source "$ROOT/verify-venv/bin/activate"
+fi
 ```
 
-**期望**：①②③④⑤⑧⑨ 各为 `1`，⑥ 与 ⑦ **相等**（1.5.3 时都是 `4`）。
+提交时使用 noreply 身份和内联 credential helper，不改全局配置。组织仓库 owner 可以不同于登录账号；这种情况单独设置 R，提交身份仍使用确认的登录账号。
 
-已在 pristine 上游 1.5.3 上实测，输出为 `①1 ②1 ③1 ④1 ⑤1 ⑥4 ⑦4 ⑧1 ⑨1`。
+只有需要新设/更新 Secrets 时才读取参数并校验，不把公钥写进命令参数或历史记录：
 
-⚠️ **⑥ 必须用 `uses: rustdesk-org/run-on-arch-action` 这个精确模式**，不能用宽松的 `run-on-arch-action`——补丁 ⑥ 自己加的注释里也含这个词，打完补丁后宽松模式会数出 8 而不是 4。
+```bash
+read -r -p 'ID server (host:port): ' RENDEZVOUS_SERVER
+read -r -p 'API URL: ' API_SERVER
+read -r -s -p 'Server public key: ' RS_PUB_KEY
+export RENDEZVOUS_SERVER API_SERVER RS_PUB_KEY
+python3 - <<'PY'
+import base64, os
+from urllib.parse import urlsplit
+key = os.environ['RS_PUB_KEY']
+assert key == key.strip() and len(key) == 44, '公钥必须为无首尾空白的 44 字符 Base64'
+raw = base64.b64decode(key, validate=True)
+assert len(raw) == 32 and base64.b64encode(raw).decode() == key, '公钥必须编码 32 字节'
+id_server = os.environ['RENDEZVOUS_SERVER']
+p = urlsplit('//'+id_server)
+assert p.hostname and p.port and not p.username and not p.password, 'ID 地址必须含有效端口'
+assert not p.path and not p.query and not p.fragment, 'ID 地址不是 URL'
+api = os.environ['API_SERVER']
+p = urlsplit(api)
+assert p.scheme in ('http', 'https') and p.hostname, 'API 需要完整 HTTP(S) URL'
+assert not p.username and not p.password, 'API 地址不得包含凭据'
+assert p.path in ('', '/') and not p.query and not p.fragment, '本基线使用 API 根地址'
+if p.port is not None:
+    assert 0 < p.port < 65536
+assert all(not any(c.isspace() or c in '\"\'' for c in v)
+           for v in (id_server, api)), '地址含不适合直接嵌入此基线 YAML 的字符'
+print('输入格式通过；仍需核对实际服务器公钥、端点与反代')
+PY
+```
 
-任一为 0 → 上游改了这处，**停下来读上下文重新设计补丁**。⑥≠⑦ → 说明有新的 `run-on-arch-action` 用法不符合该模式，必须逐个人工确认。
+非根路径 API、特殊部署或不同 WebSocket 域名不直接套本基线，先核对上游解析与服务器路由。
 
-### 3.1 源码补丁（4 处）
+## 3. 固定版本并导出源码
 
-**① `libs/hbb_common/src/config.rs` — 烧入 ID 服务器**
+### 3.1 查询而不是猜测“最新”
+
+```bash
+gh release list --repo rustdesk/rustdesk --limit 10 \
+  --json tagName,isLatest,isPrerelease,publishedAt
+UPSTREAM_TAG=$(gh release view --repo rustdesk/rustdesk --json tagName --jq .tagName)
+gh release view "$UPSTREAM_TAG" --repo rustdesk/rustdesk \
+  --json tagName,isPrerelease,publishedAt,targetCommitish
+```
+
+gh release view 不带 tag 取 GitHub 标记的最新正式 Release，不等于开发分支 HEAD，也不保证按版本号排序。选择预发布时显式设置 UPSTREAM_TAG 并标注。2026-11-10 核对时，1.5.3 是预发布，最新正式 Release 为 1.5.1；下述补丁参考 1.5.3，不能称为正式稳定版，也不能保证逐字适用于 1.5.1 或未来版本。
+
+```bash
+git clone --depth 1 --branch "$UPSTREAM_TAG" \
+  https://github.com/rustdesk/rustdesk.git "$UP"
+git -C "$UP" submodule update --init --recursive --depth 1
+UPSTREAM_SHA=$(git -C "$UP" rev-parse HEAD)
+git -C "$UP" ls-tree HEAD libs/hbb_common
+git -C "$UP/libs/hbb_common" rev-parse HEAD
+git -C "$UP" status --short
+```
+
+核对 gitlink commit 与实际 hbb_common HEAD 一致，不改用公共库最新分支。记录本次 tag、两个 commit，作为交付依据。
+
+升级任务还要对比当前已安装版本：最新正式版低于已用预发布时，不自动降级，先确认版本策略。
+
+参考基线：主仓库 `95cca3f661f635b3cc85c04935fe8d96d8f432ef`，hbb_common `fae47e024dd83cef6aaecde0aa7d11731df11649`。这些是上游公开标识；其他版本的路径、action、签名脚本和矩阵需重新核对。
+
+### 3.2 先阅读的完整链路
+
+在 UP 内完整阅读第 4 节函数及整个相关 workflow job，确认：
+
+- ID：Config::get_rendezvous_servers/get_rendezvous_server → mediator → socket 连接。
+- Key：get_key → get_rs_pk → 握手验签；空配置和非法公钥不同。
+- API：调用处传入的选项 → get_api_server → get_api_server_，含 Windows 文件名覆盖及外层 URL 处理。
+- WebSocket：allow-websocket → socket_client::connect → check_ws → 协议、路径与端口选择。
+- 构建：caller → reusable workflow → 实际 cargo/Flutter 编译进程或容器 → 打包 → 发布。
+- macOS：Xcode build → build.py 拷入 service → 重签 → DMG；查看签名脚本与 entitlements。
+
+锚点仅辅助定位，不能证明上下文不变。打过补丁的文件不要再要求原始字符串出现，应按后置行为检查。上游已实现等价功能时不重复注入。
+
+### 3.3 导出完整已跟踪文件，不带 Git 元数据
+
+下列脚本支持本基线的一个 hbb_common submodule；结构变化会中止，先调整方案。它从完整索引取文件表，保留符号链接和执行权限，不依赖 .gitignore，清单放在仓库外。
+
+```bash
+python3 - <<'PY'
+import json, os, pathlib, shutil, subprocess
+up, tree, root = (pathlib.Path(os.environ[k]) for k in ('UP', 'TREE', 'ROOT'))
+def entries(repo):
+    data = subprocess.check_output(['git', '-C', str(repo), 'ls-files', '--stage', '-z'])
+    result = {}
+    for record in data.split(b'\0'):
+        if not record:
+            continue
+        meta, path = record.split(b'\t', 1)
+        mode, oid, stage = meta.split()
+        assert stage == b'0', '源码存在未解决冲突'
+        result[os.fsdecode(path)] = (mode.decode(), oid.decode())
+    return result
+main = entries(up)
+links = {p: oid for p, (mode, oid) in main.items() if mode == '160000'}
+assert set(links) == {'libs/hbb_common'}, 'submodule 结构改变，先重新分析'
+sub = up / 'libs/hbb_common'
+assert subprocess.check_output(['git', '-C', str(sub), 'rev-parse', 'HEAD']).decode().strip() == links['libs/hbb_common']
+assert not subprocess.check_output(['git', '-C', str(up), 'status', '--porcelain']), '上游工作树必须干净'
+assert not subprocess.check_output(['git', '-C', str(sub), 'status', '--porcelain']), '公共库工作树必须干净'
+source = {}
+for name, (mode, oid) in main.items():
+    if name in ('.gitmodules', '.github/workflows/flutter-ci.yml',
+                '.github/workflows/update-webpki-roots.yml') or mode == '160000':
+        continue
+    source[name] = (up / name, mode)
+for name, (mode, oid) in entries(sub).items():
+    assert mode != '160000' and '.git' not in pathlib.PurePosixPath(name).parts, '公共库结构改变'
+    source['libs/hbb_common/' + name] = (sub / name, mode)
+assert not tree.exists(), 'TREE 必须是本次全新的导出目录'
+tree.mkdir()
+for name, (src, mode) in source.items():
+    assert mode in ('100644', '100755', '120000')
+    assert '.git' not in pathlib.PurePosixPath(name).parts
+    dst = tree / name
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst, follow_symlinks=False)
+(root / 'source-files.json').write_text(json.dumps(sorted(source), ensure_ascii=True))
+print('已导出文件数:', len(source))
+PY
+```
+
+有意省略 .gitmodules、.github/workflows/flutter-ci.yml、.github/workflows/update-webpki-roots.yml；hbb_common 的 .git gitfile 不在跟踪清单中，不会复制。flutter-ci 是无安装包输出的自动全平台构建；update-webpki-roots 会每周更新 lockfile、强推维护分支并尝试创建 PR，不能未经单独授权带入产物仓库。省略维护流程不代表不再需要更新 TLS 根证书，应在每次升级/安全维护时审查依赖。
+
+新版本出现其他 submodule、自动构建/写操作或必要 CI 时逐个重新分类，不随意删除，也不只删 nightly 的 schedule 就认为再无自动写入。
+
+## 4. 修改清单：先核对上游，再应用
+
+以下 Rust/YAML 块是替换或插入片段，不是完整文件。不要把原/新一起粘贴，不新增重复 YAML 键。在 TREE 中修改，总计六个现有文件：三个源码文件、三个工作流文件；复用上游 macOS 签名脚本及 entitlements。
+
+### 4.1 libs/hbb_common/src/config.rs：编译期 ID 默认值与公钥
+
+将 lazy_static! 中空的 PROD 初始化替换为：
 
 ```rust
-// 找这行（在 lazy_static! 块内）
-    pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new("".to_owned());
-// 替换为
     pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new(
         match option_env!("RENDEZVOUS_SERVER") {
             Some(server) if !server.is_empty() => server,
@@ -190,14 +253,9 @@ echo "⑨ build.py 拷 service:    $(grep -c 'cp -rf ../target/release/service' 
     );
 ```
 
-> **为什么烧这里而不是 `RENDEZVOUS_SERVERS` 常量**：`PROD_RENDEZVOUS_SERVER` 在解析链第 3 级（常量在第 5 级）；`get_custom_rendezvous_server()` 读它，所以 API 能自动推导；`websocket.rs` 的 `own_servers` 白名单也读它，所以 WebSocket 能识别为自有服务器。改常量会同时丢掉后两条。
-
-**② `libs/hbb_common/src/config.rs` — 烧入公钥**
+将 RS_PUB_KEY 常量改为下列定义，保留当前上游官方公钥作为空编译变量时的默认值。下面官方常量对应参考 commit，不是用户需要提供的公钥：
 
 ```rust
-// 找这行
-pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";
-// 替换为
 pub const PUBLIC_RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";
 pub const RS_PUB_KEY: &str = match option_env!("RS_PUB_KEY") {
     Some(key) if !key.is_empty() => key,
@@ -205,891 +263,529 @@ pub const RS_PUB_KEY: &str = match option_env!("RS_PUB_KEY") {
 };
 ```
 
-**③ `libs/hbb_common/src/websocket.rs` — 修 ws/wss 判定（在 `check_ws()` 内）**
+不修改 RENDEZVOUS_SERVERS 官方列表。非空内置 ID 默认值优先于该列表，但域名不可达不会让配置解析自动切换官方服务器；显式 public-server 路径仍可能使用官方常量。包里存在官方域名不是单独的失败判据。
+
+### 4.2 src/common.rs：编译期 API 默认值
+
+在 get_api_server_() 中保留 Windows 文件名 API 覆盖和显式 api 参数优先级。在 if !api.is_empty() 返回之后、let s0 = get_custom_rendezvous_server(custom); 之前插入：
 
 ```rust
-// 原（在 check_ws() 函数内）
-    let protocol = if is_domain {
-        let api_server = Config::get_option("api-server");
-        if api_server.starts_with("https") {
-            "wss"
-        } else {
-            "ws"
-        }
-    } else {
-        "ws"
-    };
-
-// 改为
-    let protocol = if is_domain {
-        let api_server = Config::get_option("api-server");
-        let api_server = if api_server.is_empty() {
-            option_env!("API_SERVER").unwrap_or("").to_owned()
-        } else {
-            api_server
-        };
-        if api_server.starts_with("https") {
-            "wss"
-        } else {
-            "ws"
-        }
-    } else {
-        "ws"
-    };
-```
-
-> **不打会怎样**：开启「使用 WebSocket」时（`allow-websocket = "Y"`，默认关闭），`check_ws()` 直接读原始选项、绕过 `get_api_server()`，选项为空 → 选 `ws://`（明文 80）→ HTTPS-only 反代连不上 → 客户端永远卡在「正在接入 RustDesk 网络...」。**这个症状极具误导性**：该提示反映的是 ID 服务器连通状态，不是 API 状态。
-
-**④ `src/common.rs` — 让 API_SERVER 生效（在 `get_api_server_()` 内）**
-
-```rust
-// 原（在 get_api_server_() 函数内）
-    if !api.is_empty() {
-        return api.to_owned();
-    }
-    let s0 = get_custom_rendezvous_server(custom);
-
-// 改为
-    if !api.is_empty() {
-        return api.to_owned();
-    }
     if let Some(baked) = option_env!("API_SERVER") {
         if !baked.is_empty() {
             return baked.to_owned();
         }
     }
-    let s0 = get_custom_rendezvous_server(custom);
 ```
 
-> **不打会怎样**：API 会走推导得到 `http://<host>:21114`。若 21114 未对公网开放（走 HTTPS 反代的常见情况），登录/设备注册/地址簿同步全部失效。
+不改外层 get_api_server() 的禁用注册、斜杠和 HTTPS 21114 处理。没有本补丁时，自有 ID 的默认 API 可能按端口减 2 推导成 HTTP 21114，而非用户 HTTPS 反代地址。
 
-### 3.2 工作流补丁（3 处，都在 `.github/workflows/flutter-build.yml`）
+### 4.3 libs/hbb_common/src/websocket.rs：空 API 选项时使用编译期协议
 
-**⑤ env 块导出 3 个 secret**
+在 check_ws() 域名协议分支中，紧接已有 let api_server = Config::get_option("api-server"); 插入：
 
-定位：顶层 `env:` 块的**最后一行**是 `SIGN_BASE_URL`（3.0 自检的 ⑤ 就是它），紧接其后是空行和 `jobs:`。在 `SIGN_BASE_URL` 那行之后追加：
+```rust
+        let api_server = if api_server.is_empty() {
+            option_env!("API_SERVER").unwrap_or("").to_owned()
+        } else {
+            api_server
+        };
+```
+
+保留其后 starts_with("https") 选择 wss/ws 的逻辑。本补丁覆盖域名端点、启用 WebSocket、API 选项为空且内置 API 是 HTTPS 的情况；不覆盖 IP 端点或所有 Windows 文件名 API 覆盖情况，不是全程序统一 API 解析器。
+
+check_ws() 在 WebSocket 关闭时直接返回原地址。本补丁不自动开启开关，也不自动配置反代；开启后分别验证 /ws/id 和 /ws/relay，不只测试 TCP 或登录。
+
+### 4.4 .github/workflows/flutter-build.yml：三个编译环境变量
+
+向现有顶层 env 增加三项，保留其余配置：
 
 ```yaml
-# 原
-  SIGN_BASE_URL: "${{ secrets.SIGN_BASE_URL }}-2"
-
-jobs:
-
-# 改为
-  SIGN_BASE_URL: "${{ secrets.SIGN_BASE_URL }}-2"
   RS_PUB_KEY: "${{ secrets.RS_PUB_KEY }}"
   RENDEZVOUS_SERVER: "${{ secrets.RENDEZVOUS_SERVER }}"
   API_SERVER: "${{ secrets.API_SERVER }}"
-
-jobs:
 ```
 
-⚠️ 缩进必须是 **2 个空格**（与其他 env 键对齐）。1.5.3 的 `env:` 块在 23–64 行，但**不要记行号**，用 `SIGN_BASE_URL` 定位。
-
-**⑥ 4 处 `run-on-arch-action` 加 `env:` 输入**
-
-分属 `build-rustdesk-linux`、`build-rustdesk-linux-drm`、`build-rustdesk-linux-sciter`、`build-flatpak`。**用 grep 定位，不要记行号**（补丁 ⑤ 和 ⑥ 自身都会让行号位移）：
-
-```bash
-grep -n "uses: rustdesk-org/run-on-arch-action" .github/workflows/flutter-build.yml
-```
-
-四处模式完全一致，可一次性全局替换（替换前用 3.0 的 ⑥⑦ 确认处数相等）：
+检查所有实际编译边界。参考版本四个 rustdesk-org/run-on-arch-action 位于 build-rustdesk-linux、build-rustdesk-linux-drm、build-rustdesk-linux-sciter、build-flatpak。在每个 action 的 with 中增加：
 
 ```yaml
-# 找
-          githubToken: ${{ github.token }}
-          setup: |
-# 替换为
-          githubToken: ${{ github.token }}
           env: |
             RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
             RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
             API_SERVER: ${{ secrets.API_SERVER }}
-          setup: |
 ```
 
-> **不打会怎样**：Linux 构建跑在 `ubuntu18.04` 容器内，`dockerRunArgs` 只有 `--volume` 没有 `-e`，**工作流级 env 不会跨进容器**。结果：构建全绿，但 Linux 全部产物（deb/rpm/AppImage/flatpak/archlinux）**静默烧入官方服务器**。Windows/macOS/Android 是原生 runner，不受影响——所以这个 bug 只表现在 Linux，很容易漏。
->
-> 该 action 的 `action.yml` 明确支持 `env` 输入："Environment variables to propagate to the container... available in both run and setup"。
->
-> archlinux / AppImage / rpm **不需要单独修**：`res/PKGBUILD` 只有 `package()` 没有 `build()`，只是 `cp -r` 已构建的 bundle；AppImage 下载 `.deb` 重打包；`rpmbuild` 在同一容器内。
+这是 action 的 YAML 输入，不是 step 级 env。固定 action d3fcfbb632b84cf7f6bc772bfaaa2c2f4f8789a8 的定义支持容器变量传播；runner 环境不自动跨容器。上游 action 或构建方式变化时重新核对输入及 cargo 所在进程。
 
-**⑦ macOS 打包前 ad-hoc 重签**
+本基线三个值都是第 2 节校验过的简单地址和 Base64，可作为上面的 YAML 标量。扩展为特殊字符输入时，先正确编码并校验 action 内层 YAML，不直接拼接未经校验的值。
 
-在 `create unsigned dmg` 步骤的 `run: |` **第一行**插入重签调用，原有内容全部保留在其后：
+### 4.5 同一工作流：macOS ad-hoc 包保持完整 seal
 
-```yaml
-# 原
-      - name: create unsigned dmg
-        if: env.UPLOAD_ARTIFACT == 'true'
-        run: |
-          CREATE_DMG="$(command -v create-dmg)"
-          CREATE_DMG="$(readlink -f "$CREATE_DMG")"
-          sed -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
-          create-dmg --icon "RustDesk.app" 200 190 ...（略）
+在现有 create unsigned dmg 步骤 run: | 开头插入，保留其后完整打包命令：
 
-# 改为（只在 run: | 下面加 4 行，其余一字不动）
-      - name: create unsigned dmg
-        if: env.UPLOAD_ARTIFACT == 'true'
-        run: |
-          bash ./.github/scripts/sign-macos-app.sh \
-            ./flutter/build/macos/Build/Products/Release/RustDesk.app \
-            - \
-            ./flutter/macos/Runner/Release.entitlements
-          CREATE_DMG="$(command -v create-dmg)"
-          CREATE_DMG="$(readlink -f "$CREATE_DMG")"
-          sed -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
-          create-dmg --icon "RustDesk.app" 200 190 ...（略）
+```bash
+bash ./.github/scripts/sign-macos-app.sh \
+  ./flutter/build/macos/Build/Products/Release/RustDesk.app \
+  - \
+  ./flutter/macos/Runner/Release.entitlements
 ```
 
-⚠️ 缩进是 **10 个空格**（`run: |` 块内其他行的缩进）。三个参数依次是：app 路径、签名身份 `-`（ad-hoc）、entitlements 路径。
+参考版本 build.py 在 Xcode 签名后拷入 Contents/MacOS/service，会使原 bundle seal 失效。上游脚本按嵌套代码顺序重签，带 runtime 与 Release entitlements，并严格校验。缺少此脚本的旧版先分析签名链，不把不存在的路径写进工作流。
 
-⚠️ 只改 `create unsigned dmg` 这一步。**不要动**后面的 `Codesign app and create signed dmg`（它 gated on `MACOS_P12_BASE64`，自建时自动跳过）。
+保留后续正式签名/公证分支和条件；有正式身份时此步骤也可能先执行，再正式重签。- 是 ad-hoc，不是 Developer ID 或公证；修好 seal 不保证 Gatekeeper 放行或所有 Mac 可双击运行。
 
-> **不打会怎样**：`build.py` 里有一行 `cp -rf ../target/release/service .../RustDesk.app/Contents/MacOS/`，它在 Xcode 完成 ad-hoc 签名**之后**才把 9.97MB 的 `service` 塞进 bundle，封印清单不含它 → 签名损坏 → macOS 报**「已损毁，无法打开，应该移到废纸篓」**，且 `xattr -rd com.apple.quarantine` **完全无效**（因为坏的是签名不是隔离属性）。
->
-> 上游靠后续的 "Codesign app and create signed dmg" 步骤重签，但那步 gated on `MACOS_P12_BASE64`，自建时被跳过。
->
-> **复用上游的 `sign-macos-app.sh` 而不是自己写 codesign**：它已处理正确顺序（Frameworks 内 Mach-O → `.framework` 目录 → `Contents/MacOS/service` → 带 entitlements 签 bundle），末尾自带 `codesign --verify --deep --strict`，配合 `set -euo pipefail`，签名坏了会让步骤失败而不是产出坏包。传 `-` 时脚本自动跳过 `--timestamp`。
+### 4.6 .github/workflows/flutter-nightly.yml：手动触发与 caller 权限
 
-### 3.3 工作流补丁（另外 2 个文件）
-
-**⑧ `flutter-nightly.yml` 和 `flutter-tag.yml` 各加 caller 级权限（两个文件都要改）**
+参考版本可替换为以下完整内容：
 
 ```yaml
-# flutter-nightly.yml —— 原
-jobs:
-  run-flutter-nightly-build:
-    uses: ./.github/workflows/flutter-build.yml
-    secrets: inherit
+name: Flutter Nightly Build
 
-# flutter-nightly.yml —— 改为
+on:
+  workflow_dispatch:
+
 jobs:
   run-flutter-nightly-build:
     uses: ./.github/workflows/flutter-build.yml
     permissions:
       contents: write
     secrets: inherit
+    with:
+      upload-artifact: true
+      upload-tag: "nightly"
 ```
 
-```yaml
-# flutter-tag.yml —— 原
-jobs:
-  run-flutter-tag-build:
-    uses: ./.github/workflows/flutter-build.yml
-    secrets: inherit
+删去 schedule，避免每天无意构建并覆盖 nightly Release。nightly 是产物渠道名，不说明一定取开发分支。
 
-# flutter-tag.yml —— 改为
-jobs:
-  run-flutter-tag-build:
-    uses: ./.github/workflows/flutter-build.yml
+### 4.7 .github/workflows/flutter-tag.yml：保留触发器，增加 caller 权限
+
+在调用 flutter-build.yml 的 run-flutter-tag-build job 中，与 uses、secrets 同级增加：
+
+```yaml
     permissions:
       contents: write
-    secrets: inherit
 ```
 
-⚠️ 两个文件的 job 名不同（`run-flutter-nightly-build` / `run-flutter-tag-build`），`permissions:` 块插在 `uses:` 之后、`secrets:` 之前，缩进 **4 个空格**（与 `uses:` 对齐），`contents: write` 缩进 6 个空格。
+保留 secrets: inherit、with、触发器和官方更新元数据条件，不开启只为官方仓库设计的签名更新发布。
 
-> **不打会怎样**：`flutter-build.yml` 的 `generate-sbom` 和 `publish-signed-update-metadata` 声明了 `permissions: contents: write`。**可复用工作流的 token 不能超出调用方授予的范围**，而仓库默认 `default_workflow_permissions: read` → 整个 run **1 秒内 `startup_failure`，0 个 job，无日志，无 check run，GitHub 不给任何错误注解**。
->
-> ⚠️ **不要用放宽仓库级默认权限来解决**（`PUT /repos/.../actions/permissions/workflow` 设 `write`）。那会在一个满是第三方工作流文件的公开仓上永久削弱最小权限控制。caller 级授权是正确做法。
+callee Token 权限不能超过 caller 授予范围。仓库默认保持 read，由这两个 caller 局部授予 contents write。缺少该授权是参考构建零 job 启动失败的已复现原因之一，不是所有 startup_failure 的唯一原因。
 
-**⑨ `flutter-nightly.yml` 删掉定时触发**
+优先用 nightly 手动触发，不额外推 tag。Actions 的 push.tags 是 glob 过滤规则，不是任意正则；tag 发布先核对当前规则与目标 tag。
 
-```yaml
-# 原（上游完整内容）
-on:
-  schedule:
-    # schedule build every night
-    - cron: "0 0 * * *"
-  workflow_dispatch:
+### 4.8 签名设置不要盲填
 
-# 改为（删掉 schedule 及其注释和 cron 共 3 行）
-on:
-  workflow_dispatch:
-```
+- 不使用自有 Windows 签名服务时不设置 SIGN_BASE_URL；参考工作流用 -2 哨兵跳过相应步骤，不控制 Android/Mac 签名。非空值不等于必定连接 localhost。
+- Windows 可信签名、macOS Developer ID/公证是独立任务，不是填任意三个 Secret 就完成。参考 Mac 分支还使用 MACOS_NOTARIZE_JSON，先阅读其格式、用途和条件。
+- Android 不设正式签名时，本基线是 release APK 使用 debug 签名，不是 debug 构建。不同 runner/未来构建可能用不同调试证书；稳定覆盖升级需安全保存同一 keystore、alias、密码并配置正式签名。
+- 不调用旧 playground.yml 代替本流程，不因 runner 过期擅自换整个工具链。
 
-> 不删的话每天午夜自动跑一次完整构建（85 分钟）并覆盖 Release。
-> `flutter-tag.yml` 的触发器是 `workflow_dispatch` + `push: tags:`，**不需要改**。
+## 5. 组装目标仓库并验证
 
-### 3.4 要删除的文件
+### 5.1 新仓库与已有仓库分开
 
-| 文件 | 原因 |
-|---|---|
-| `.gitmodules` | hbb_common 改为内联目录 |
-| `libs/hbb_common/.git` | 同上（它是个 gitfile，内容 `gitdir: ../../.git/modules/libs/hbb_common`） |
-| `.github/workflows/flutter-ci.yml` | `on: push: branches: [master]`，每次推送白跑一次全平台构建，且 `upload-artifact: false` 什么都不产出 |
+先执行 gh repo view "$R" --json nameWithOwner,isFork,visibility,defaultBranchRef。失败可能是不存在、权限不足或网络错误，不能一律当不存在。核清目标后选一条路线。
 
-### 3.5 明确不要动的东西
-
-**❌ 不要设 `SIGN_BASE_URL` 这个 Secret。** `flutter-build.yml` 里它是 `"${{ secrets.SIGN_BASE_URL }}-2"`，末尾硬拼了 `-2`。不设置时值正好是 `-2`，所有 `!= '-2'` 的签名步骤自动跳过——这是上游故意让非官方仓库能直接跑的设计。设了反而变成 `<你的值>-2`，签名步骤会执行并去连 `http://localhost:5000` 然后失败。
-
-**❌ 不要跑 `playground.yml`。** 它是 macos-13/sciter 时代的旧矩阵，不调用 `flutter-build.yml`，而且它的 `SIGN_BASE_URL` 没有 `-2` 后缀。
-
-**❌ 不要改 `RENDEZVOUS_SERVERS` 常量**（`config.rs` 里的 `&["rs-ny.rustdesk.com"]`）。它在解析链第 5 级（末级兜底），永远轮不到。保留它的好处是域名失效时客户端不会崩在空地址上。**产物里能 `strings` 到 `rs-ny.rustdesk.com` 是预期的，不是 bug。**
-
-**❌ 不要设 `ANDROID_SIGNING_KEY` / `MACOS_P12_BASE64`**，除非你真的有证书。不设时：Android 走 "Publish unsigned apk package" 分支产出调试签名的 APK（可正常安装）；macOS 走 "create unsigned dmg" 分支（已由补丁 ⑦ 修好签名）。
-
----
-
-## 4. GitHub 侧配置
-
-### 4.1 三个 Secret
+**首次建仓：**
 
 ```bash
-R=<GH_OWNER>/<REPO>
-gh secret set RENDEZVOUS_SERVER -R $R --app actions --body '<域名>:21116'
-gh secret set RS_PUB_KEY        -R $R --app actions --body '<公钥>'
-gh secret set API_SERVER        -R $R --app actions --body 'https://<域名>'
-gh secret list -R $R --app actions     # 只返回名字+时间戳，值不可读回
+mkdir "$WT"
+git -C "$WT" init -b master
+BUILD_BRANCH=master
 ```
 
-必须是 **Secret** 不是 Variable（工作流读的是 `secrets.`）。
+**远端已预建、但尚无任何提交/引用：**先确认认证成功且 refs 确实为空，不把网络失败当空仓库；走首次索引路线但跳过远端创建：
 
-**`RENDEZVOUS_SERVER` 建议带端口 `:21116`**：带端口时 `increase_port("host:21116", +1)` 直接得出中继 `host:21117`；不带端口则依赖 `check_port()` 补默认端口，多一层间接。两种都能工作，带端口更精确。
+```bash
+REFS=$(git -c credential.helper='!gh auth git-credential' ls-remote "https://github.com/$R.git")
+test -z "$REFS"
+BUILD_BRANCH=$(gh api "repos/$R" --jq .default_branch)
+mkdir "$WT"
+git -C "$WT" init -b "$BUILD_BRANCH"
+```
 
-**`API_SERVER` 必须显式设置**（如果 API 走反代）：不设则会推导出 `http://<域名>:21114`，而反代场景下 21114 通常不对公网开放。
+**更新已有提交的专用产物仓库：**
 
-### 4.2 仓库设置
+```bash
+git -c credential.helper='!gh auth git-credential' clone "https://github.com/$R.git" "$WT"
+BUILD_BRANCH=$(gh repo view "$R" --json defaultBranchRef --jq .defaultBranchRef.name)
+test "$(git -C "$WT" branch --show-current)" = "$BUILD_BRANCH"
+git -C "$WT" status --short
+```
 
-| 项 | 值 | 检查/设置命令 |
+只操作新克隆，不清空原工作区。先审查已有仓库相对上次上游的定制；除本手册六文件补丁外的品牌、功能、配置、工作流不能被新版源码静默覆盖。未知定制先确定保留方式。
+
+### 5.2 保留手册，生成删除候选
+
+```bash
+python3 - <<'PY'
+import json, os, pathlib, shutil, subprocess
+root, tree, wt = (pathlib.Path(os.environ[k]) for k in ('ROOT', 'TREE', 'WT'))
+manual = pathlib.Path(os.environ['MANUAL'])
+assert manual.is_file(), '找不到用户保留的手册'
+name = 'docs/SELF-BUILD-CN.md'
+expected = set(json.loads((root / 'source-files.json').read_text()))
+assert name not in expected, '上游存在同名手册，先处理冲突'
+expected.add(name)
+dst = tree / name
+dst.parent.mkdir(parents=True, exist_ok=True)
+shutil.copy2(manual, dst)
+assert not subprocess.check_output(['git', '-C', str(wt), 'status', '--porcelain']), '目标克隆不干净'
+staged = subprocess.check_output(['git', '-C', str(wt), 'ls-files', '--stage', '-z'])
+assert not any(r.split(b' ', 1)[0] == b'160000' for r in staged.split(b'\0') if r), '现有仓库仍有 submodule，需另行迁移'
+old = {os.fsdecode(p) for p in subprocess.check_output(
+    ['git', '-C', str(wt), 'ls-files', '--cached', '-z']).split(b'\0') if p}
+removed = sorted(old - expected)
+(root / 'expected-files.json').write_text(json.dumps(sorted(expected), ensure_ascii=True))
+(root / 'removed-paths.json').write_text(json.dumps(removed, ensure_ascii=True, indent=2))
+(root / 'approved-removals.json').write_text('[]')
+print('待审查删除候选:', json.dumps(removed, ensure_ascii=True))
+PY
+```
+
+审查 removed-paths.json：区分上游删除的文件、本方案省略的流程、用户新增文件。只将确认可移除的路径写进仓库外 approved-removals.json。未确定定制不删除；需保留时加入 TREE 与 expected-files.json 清单。首次候选为空，无需改批准清单。
+
+### 5.3 应用已审查的新树，暂存完整文件表
+
+仅修改本次新克隆，先保留其 HEAD 快照；没有历史的新仓库跳过快照。布局变化会中止，另行迁移，不用递归删除强行解决。
+
+```bash
+python3 - <<'PY'
+import json, os, pathlib, shutil, subprocess
+root, tree, wt = (pathlib.Path(os.environ[k]) for k in ('ROOT', 'TREE', 'WT'))
+assert not subprocess.check_output(['git', '-C', str(wt), 'status', '--porcelain']), '目标克隆必须干净'
+expected = set(json.loads((root / 'expected-files.json').read_text()))
+old = {os.fsdecode(p) for p in subprocess.check_output(
+    ['git', '-C', str(wt), 'ls-files', '--cached', '-z']).split(b'\0') if p}
+approved = set(json.loads((root / 'approved-removals.json').read_text()))
+assert approved == old - expected, '删除计划未完成审查，停止覆盖'
+for name in sorted(approved | expected):
+    path = pathlib.PurePosixPath(name)
+    assert not path.is_absolute() and '..' not in path.parts and '.git' not in path.parts
+    dst = wt / name
+    for parent in dst.parents:
+        if parent == wt:
+            break
+        assert not parent.is_symlink(), '父目录为符号链接，先处理布局变化'
+    assert not dst.exists() or dst.is_file() or dst.is_symlink(), '文件/目录布局改变: ' + name
+    if name in expected:
+        src = tree / name
+        assert src.is_file() or src.is_symlink(), '新树缺少文件: ' + name
+head = subprocess.run(['git', '-C', str(wt), 'rev-parse', '--verify', 'HEAD'], capture_output=True)
+if head.returncode == 0:
+    with (root / 'previous-head.tar').open('wb') as f:
+        subprocess.run(['git', '-C', str(wt), 'archive', 'HEAD'], stdout=f, check=True)
+for name in sorted(approved | expected):
+    dst = wt / name
+    if dst.is_symlink() or dst.is_file():
+        dst.unlink()
+    if name in expected:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(tree / name, dst, follow_symlinks=False)
+subprocess.run(['git', '-C', str(wt), 'add', '-u'], check=True)
+paths = root / 'expected-paths.nul'
+paths.write_bytes(b''.join(os.fsencode(p) + b'\0' for p in sorted(expected)))
+subprocess.run(['git', '--literal-pathspecs', '-C', str(wt), 'add', '--force',
+                '--pathspec-from-file=' + str(paths), '--pathspec-file-nul'], check=True)
+actual = {os.fsdecode(p) for p in subprocess.check_output(
+    ['git', '-C', str(wt), 'ls-files', '--cached', '-z']).split(b'\0') if p}
+assert actual == expected, ('完整索引不匹配', sorted(expected-actual), sorted(actual-expected))
+assert not subprocess.check_output(['git', '-C', str(wt), 'ls-files', '--others', '--exclude-standard', '-z']), '有意外未跟踪文件'
+print('完整索引核对通过，文件数:', len(actual))
+PY
+```
+
+用 git ls-files --cached -z 检查完整索引，不用 git diff --cached --name-only 当全量表；后者在更新模式只列变化，还包含删除路径。强制暂存只作用于上游已跟踪文件和明确保留手册，避免漏掉被 .gitignore 忽略的图标。
+
+数量依所选版本变化，不写死历史数量。JSON/NUL 清单、快照、校验输出都在 ROOT，不在提交树里。
+
+### 5.4 两个不同角度检查后提交
+
+**A：源码与树完整性。** 比较 UP 原始文件表、TREE 补丁树、WT 完整索引；未改文件的内容、链接目标、执行权限应一致。只允许第 4 节六文件差异、内联库、有意省略文件和手册；额外定制逐项说明。检查 staged diff、模式、未跟踪文件，防止漏文件或加入凭据。
+
+```bash
+git -C "$WT" diff --cached --check
+git -C "$WT" diff --cached --stat
+git -C "$WT" diff --cached -- .github/workflows \
+  libs/hbb_common/src/config.rs libs/hbb_common/src/websocket.rs src/common.rs
+git -C "$WT" ls-files --stage libs/hbb_common
+git -C "$WT" status --short
+```
+
+**B：YAML 与执行边界。** 解析拒绝重复键，避免 YAML 1.1 把 on 当布尔值。解析成功不证明 Actions 表达式、权限、容器和构建一定正确：
+
+```bash
+python3 - <<'PY'
+import os, pathlib, yaml
+class UniqueLoader(yaml.SafeLoader):
+    pass
+UniqueLoader.yaml_implicit_resolvers = {
+    key: [(tag, rx) for tag, rx in rules if tag != 'tag:yaml.org,2002:bool']
+    for key, rules in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+def mapping(loader, node):
+    result = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node)
+        assert key not in result, '重复 YAML 键: ' + str(key)
+        result[key] = loader.construct_object(value_node)
+    return result
+UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+base = pathlib.Path(os.environ['WT']) / '.github/workflows'
+for path in sorted(base.glob('*.yml')) + sorted(base.glob('*.yaml')):
+    with path.open() as f:
+        doc = yaml.load(f, Loader=UniqueLoader)
+    assert isinstance(doc, dict) and 'on' in doc and 'jobs' in doc, str(path)
+print('工作流 YAML 结构与重复键检查通过')
+PY
+```
+
+逐项确认：三个顶层 env；各实际编译容器三变量；两 caller 的 contents write/secrets inherit；nightly 无定时触发；macOS 重签在最后修改 bundle 之后、DMG 之前；entitlements 保留；无新增隐藏错误的 continue-on-error。可额外运行 actionlint，但不替代调用链审查。
+
+## 6. GitHub 配置、推送与启动
+
+以下需明确授权，不重复创建已有仓库，不无故覆盖已有 Secrets。
+
+### 6.1 提交与推送
+
+只有远端不存在且已获创建授权时执行建仓；预建空仓和已有提交的仓库都跳过。先确认公开/私有，示例为公开；需私有时改用 --private：
+
+```bash
+gh repo create "$R" --public --description 'Self-hosted RustDesk client builds'
+```
+
+本地新初始化的仓库（含预建空远端）添加 origin；已有 clone 自带 origin，不重复执行：
+
+```bash
+git -C "$WT" remote add origin "https://github.com/$R.git"
+```
+
+审查全部已暂存内容，用新提交保留历史；无变化不创建空提交。提交信息按本次事实填写并用 HEREDOC：
+
+```bash
+git -C "$WT" -c user.name="$GH_OWNER" -c user.email="$GIT_EMAIL" \
+  commit -m "$(cat <<'EOF'
+Prepare the selected RustDesk release for self-hosted client builds.
+EOF
+)"
+git -C "$WT" -c credential.helper='!gh auth git-credential' \
+  push -u origin "$BUILD_BRANCH"
+BUILD_SHA=$(git -C "$WT" rev-parse HEAD)
+REMOTE_SHA=$(git -C "$WT" -c credential.helper='!gh auth git-credential' \
+  ls-remote origin "refs/heads/$BUILD_BRANCH")
+test "${REMOTE_SHA%%[[:space:]]*}" = "$BUILD_SHA"
+gh repo view "$R" --json defaultBranchRef --jq .defaultBranchRef.name
+```
+
+核对默认分支与已推送流程一致；workflow_dispatch 要求默认分支存在该工作流。若不一致先查实际状态，改变默认分支需明确授权。fast-forward 被拒先查远端新提交，不 reset/amend/force push。保留上游许可证和版权声明。
+
+### 6.2 Secrets 与权限
+
+仅新设/更新时执行，标准输入设置，不打印值；必须是 Actions Secrets，不是 Variables：
+
+```bash
+python3 - <<'PY'
+import os, subprocess
+for name in ('RENDEZVOUS_SERVER', 'RS_PUB_KEY', 'API_SERVER'):
+    subprocess.run(['gh', 'secret', 'set', name, '--repo', os.environ['R'], '--app', 'actions'],
+                   input=os.environ[name].encode(), check=True)
+PY
+gh secret list --repo "$R" --app actions
+gh api "repos/$R/actions/permissions"
+gh api "repos/$R/actions/permissions/workflow"
+```
+
+确认 Actions 启用、组织策略允许 action、默认 workflow 权限保持 read。需启用 Actions/改其他设置时说明具体变更并获授权，不改仓库默认 Token 为 write。
+
+### 6.3 触发并准确关联本次 run
+
+先看同渠道是否有构建在跑；并发向同一 nightly Release 发布可能混入不同版本资产。不无故并发触发或自动取消他人任务：
+
+```bash
+gh run list --repo "$R" --workflow flutter-nightly.yml --limit 10 \
+  --json databaseId,headSha,status,conclusion,url
+DISPATCH_AT=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+gh workflow run flutter-nightly.yml --repo "$R" --ref "$BUILD_BRANCH"
+```
+
+若 gh 返回本次 run URL，使用其中 ID；否则按工作流、事件、分支、SHA、触发时间查询，不随便取最近一个：
+
+```bash
+gh run list --repo "$R" --workflow flutter-nightly.yml \
+  --event workflow_dispatch --branch "$BUILD_BRANCH" --commit "$BUILD_SHA" \
+  --created ">=$DISPATCH_AT" --limit 20 \
+  --json databaseId,headSha,createdAt,status,conclusion,url
+```
+
+空结果可能是 run 尚未生成，不等于要再次触发。稍后查实际状态；候选不唯一时核对 URL/时间。确定后将真实数字 ID 赋给 RID：
+
+```bash
+RID='本次确认的数字run_id'
+gh run view "$RID" --repo "$R" --json headSha,status,conclusion,url
+gh api --paginate "repos/$R/actions/runs/$RID/jobs?per_page=100" \
+  --jq '.jobs[] | {name,status,conclusion}'
+```
+
+queued 时零 job 可能正常，要结合 run 状态。startup_failure 且零 job 时查 caller 权限、语法、政策和错误，不一概归因。
+
+用户只要求确认开始时，交付正确 run URL、SHA、queued/in_progress 证据并注明尚未完成；要求等到结束时执行：
+
+```bash
+gh run watch "$RID" --repo "$R" --exit-status
+```
+
+failure 就是本次 workflow 失败，不能以部分包存在改称全绿。查失败 job、发布依赖，说明未更新/仍为旧包的平台。历史 job 数、耗时、skipped 数不是未来固定标准，应按当前矩阵核对。
+
+## 7. 验证：不必每次下载所有安装包
+
+### 7.1 范围与证据边界
+
+| 情况 | 最低检查 | 下载策略 |
 |---|---|---|
-| 可见性 | **Public** | 见下方成本说明 |
-| Actions | 启用 | `gh api /repos/$R/actions/permissions` → `{"enabled":true,...}` |
-| `default_workflow_permissions` | **保持 `read`** | `gh api /repos/$R/actions/permissions/workflow` |
+| 相同 commit、Secrets、工具链、工作流重跑，已有验收基线 | 本次 SHA/run、预期 jobs、发布资产与时间 | 可不下载，不是新的运行时验收 |
+| 升级上游或改配置 | 重读源码/编译/打包路径，核本次构建和发布 | 按受影响平台抽查，不默认一份 Linux 包证明四平台 |
+| 首次流程、编译环境变化、跨平台补丁 | 检查各受影响编译边界及对应产物 | 建议覆盖各平台，Windows 可取未打包 artifact |
+| macOS 签名/打包变化 | 最终 seal、嵌套代码、entitlements、安装测试 | 可在 Mac CI 检查，不必本机下 DMG |
+| WebSocket/API/服务端兼容性变化 | 默认值、WebSocket 两条路径、端到端连接 | 需实际运行，不只搜字符串 |
 
-**为什么必须公开**（Free 计划实测数据）：
+上游升级不是补丁没变就完全不用验。托管镜像、未固定依赖、cache、调试签名也会变化；同源码 SHA 不代表整个构建环境相同。
 
-```
-一次完整构建成本 = Windows 146min×$0.010 + macOS 121min×$0.062 + Linux 362min×$0.006
-                = $1.46 + $7.50 + $2.17 = $11.13
-Free 计划月度额度 = $12   →  单次构建占 93%
-产物存储上限 = 500MB      →  一次构建的产物远超此限
-公开仓库 = 不计费、不限时长、存储不限
-```
+CI 自检可减少本机下载，但属于额外实现任务，参考仓库没有全面内置值/端到端自检。正确策略应覆盖有效默认值、三变量跨编译边界、API/ws/wss、各平台打包/签名，不只找公钥。
 
-且 $11.13 是上游**暖缓存**成绩，新仓库首次构建缓存全冷会更久，极可能中途超额失败。
+strings/原始字节包含某值仅为静态旁证，不证明运行路径使用；次数受优化影响，缺失可能是字符串拆分。公钥命中、官方域名为零、邻域相邻都不是全包正确充分条件。movabs 是 x86 指令，不能泛称 arm64 也这样实现。
 
-**公开仓的隐私影响**：仓库内容不含个人信息（补丁是通用的，服务器地址和公钥在 Secrets 里，Secrets 只写不可读，API 无任何端点能取回值，日志自动打码）。唯一暴露面是 Release 产物可被下载并 `strings` 出服务器地址——但这与分发给被控端的安装包本身等价。**下载完删掉 Release 和 Artifacts 即可消除。**
+若写 CI 字符串检查，避免 strings | grep -q 在 pipefail 下提前退出造成 SIGPIPE；Windows 明确 shell。不输出服务器值，不宣称日志掩码绝对防泄漏。
 
-### 4.3 关于 fork
-
-**不要用 fork。** 本账号 `POST /repos/rustdesk/rustdesk/forks` 返回 `403 You can't fork this repository at this time`（账号级限制，已排除 scope/2FA/限流/仓库设置）。
-
-即使能 fork 也不推荐：公开仓库的 fork 永远是公开的、无法改私有；而且要额外 fork `hbb_common` 并用 GitHub API 的 trees→commits→refs 三段式移动 gitlink 指针。
-
-**改用普通仓库 + 内联 submodule**，理由见 5.1。
-
----
-
-## 5. 组装源码树并推送
-
-### 5.0 先判断走哪条路（必做）
+### 7.2 查本次产物，不拿旧 Release 当证据
 
 ```bash
-R=<GH_OWNER>/<REPO>
-if gh repo view "$R" --json name >/dev/null 2>&1; then
-  echo "仓库已存在 → 走 5.3（更新流程）"
-else
-  echo "仓库不存在 → 走 5.2（首次建仓）"
-fi
+gh api "repos/$R/releases/tags/nightly" \
+  --jq '.assets[] | {name,size,digest,updated_at,browser_download_url}'
+gh api --paginate "repos/$R/actions/runs/$RID/artifacts?per_page=100" \
+  --jq '.artifacts[] | {id,name,size_in_bytes,expired,created_at}'
 ```
 
-两条路的差别只在「怎么把新树放进仓库」：**5.2 是 `git init` 新建历史，5.3 是克隆现有仓库后换入新树（保留历史，不需要 force push）**。补丁内容、锚点自检、5.4 的文件清单核对、5.5 的远端核对，两条路完全一样。
+nightly 可被覆盖；交叉核对 run 日志、对应 artifact、时间、预期资产。digest 可能缺失；有 SHA256 时用于核下载一致性，不证明发布者身份/行为。
 
-### 5.1 为什么内联 hbb_common
-
-`libs/hbb_common` 是上游**唯一**的 submodule，且是**纯 path 依赖**：
-
-```toml
-# Cargo.toml
-hbb_common = { path = "libs/hbb_common", features = ["webrtc"] }   # 第 55 行
-members = ["libs/scrap", "libs/hbb_common", ...]                    # 第 220 行 workspace
-```
-
-已核实构建脚本里**没有任何 `git submodule` 逻辑**，工作流的 `submodules: recursive` 在无 submodule 时是空操作。内联后：不需要第二个仓库、不需要移动 gitlink、补丁直接改文件、`git diff` 一目了然。
-
-### 5.2 首次建仓
+选择下载时从实际列表取文件名，用新目录，不必全平台都下载：
 
 ```bash
-# 1. 拉上游（约 30MB，加 submodule 约 31MB）
-mkdir -p /tmp/rd && cd /tmp/rd
-git clone --depth 1 https://github.com/rustdesk/rustdesk.git upstream
-cd upstream && git submodule update --init --depth 1 libs/hbb_common
-
-# 2. 拷出干净工作树（不带 .git）
-mkdir -p /tmp/rd/build
-tar cf - --exclude=./.git . | (cd /tmp/rd/build && tar xf -)
-
-# 3. 内联 submodule + 删 3 个文件（清单见 3.4）
-cd /tmp/rd/build
-rm -f .gitmodules libs/hbb_common/.git .github/workflows/flutter-ci.yml
-
-# 4. 锚点自检（3.0 节）—— 就在 /tmp/rd/build 里跑，内容与上游一致
-#    9 项必须全部命中期望值；任一失配 → 停下报告用户，不要自行猜新补丁
-
-# 5. 打 9 处补丁（3.1 源码 4 处 + 3.2 工作流 3 处 + 3.3 工作流 2 处）
-
-# 6. YAML 校验（必须全部 OK）
-python3 -c "
-import yaml,os
-b='.github/workflows/'
-for f in sorted(os.listdir(b)):
-    try: yaml.safe_load(open(b+f)); print('OK  ',f)
-    except Exception as e: print('FAIL',f,e)
-"
-
-# 7. 初始化并暂存
-git init -q -b master
-git add -A
-
-# 8. ⚠️ 关键：补回被 .gitignore 吞掉的文件 —— 完整跑 5.4 节
-#    必须在 git add -A 之后、commit 之前做，否则漏掉的文件不会被提交
-
-# 9. 提交（用 noreply 身份，见 2.2）
-git -c user.name="<GH_OWNER>" -c user.email="<noreply邮箱>" commit -q \
-  -m "rustdesk <ver> with self-hosted server build-time injection"
-
-# 10. 建仓并推送
-gh repo create <REPO> --public --description "RustDesk with self-hosted server baked in"
-git remote add origin https://github.com/<GH_OWNER>/<REPO>.git
-git -c credential.helper='!gh auth git-credential' push -u origin master
+ASSET='从列表选择的完整文件名'
+DOWNLOAD_DIR="$ROOT/download"
+mkdir -p "$DOWNLOAD_DIR"
+gh release download nightly --repo "$R" --pattern "$ASSET" --dir "$DOWNLOAD_DIR"
 ```
 
-### 5.3 后续更新（仓库已存在，上游出了新版）
+解包失败/断流先比 size/digest，不只凭 Mac 损坏提示断言下载不全。公开资产可用查询返回的 browser_download_url 单线程 curl --fail --location --continue-at - 续传；不猜 URL、不把 Token 交给 curl、不并发写同一文件。私有资源优先 gh 认证通道。
 
-```bash
-# 1. 拉新版上游到 upstream/，按 5.2 的步骤 1-5 准备好新的 /tmp/rd/build 树
-#    （注意：此时 build/ 里可能已有 .git，下一步必须排除它）
+### 7.3 静态检查选对核心文件
 
-# 2. 克隆现有仓库
-git clone https://github.com/<GH_OWNER>/<REPO>.git work
-cd work
+参考位置如下，新版本先查实际布局：
 
-# 3. 清空工作树但保留 .git
-find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
-
-# 4. 换入新树 —— ⚠️ 必须排除 build/.git，否则会覆盖仓库自己的 .git
-(cd /tmp/rd/build && tar cf - --exclude=./.git .) | tar xf -
-
-# 5. 确认 .git 还是仓库自己的（应显示 origin 指向 <REPO>）
-git remote -v
-
-# 6. 暂存
-git add -A
-
-# 7. 核对文件清单（5.4 节的比对部分）
-#    此时多数文件已在 HEAD 里、.gitignore 不再影响它们，但仍必须核对总数：
-#    上游清单数 应等于 本仓库暂存数 + 1（flutter-ci.yml）− 1（本文档）
-#    若「仍缺失」里出现 flutter-ci.yml 和 docs/SELF-BUILD-CN.md 之外的任何条目 → 用 git add -f 补回
-
-# 8. 提交推送
-git -c user.name="<GH_OWNER>" -c user.email="<noreply邮箱>" commit -q -m "Update to rustdesk <ver>"
-git -c credential.helper='!gh auth git-credential' push origin master
-```
-
-### 5.4 ⚠️ 必须补回被 `.gitignore` 吞掉的文件
-
-**这是最容易漏、后果最严重的一步。** 全新 `git init` + `git add -A` 时，`.gitignore` 里的 `*.png` 等规则会吞掉上游**已跟踪**的文件，且**不报任何警告**。上次实测漏掉 **123 个**，其中包括 `flutter/android/app/src/main/res/mipmap-*/ic_launcher.png` 等全部 Android 启动图标 —— **漏了 Android 构建直接失败**。
-
-```bash
-# 生成上游权威清单
-cd /tmp/rd/upstream
-git ls-files > /tmp/up_main.txt
-cd libs/hbb_common && git ls-files | sed 's|^|libs/hbb_common/|' > /tmp/up_sub.txt
-cd /tmp
-cat up_main.txt up_sub.txt | grep -v "^\.gitmodules$" | grep -v "^libs/hbb_common$" | sort > up_all.txt
-echo "上游应有文件数: $(wc -l < up_all.txt)"
-
-# 生成新树实际暂存清单
-cd /tmp/rd/build
-git diff --cached --name-only | sort > new_all.txt
-echo "实际暂存数: $(wc -l < new_all.txt)"
-
-# 找出被吞掉的
-comm -23 /tmp/up_all.txt /tmp/new_all.txt > /tmp/missing.txt
-echo "被吞掉: $(wc -l < /tmp/missing.txt) 个"
-cat /tmp/missing.txt | head -20
-# 人工看一眼：这里应该包含 .github/workflows/flutter-ci.yml（故意删的），
-# 其余全部是被 .gitignore 误伤的、必须补回的文件
-
-# 强制补回（排除故意删除的 flutter-ci.yml）
-grep -v '^\.github/workflows/flutter-ci\.yml$' /tmp/missing.txt \
-  | tr '\n' '\0' | xargs -0 git add -f
-
-# 复核
-git diff --cached --name-only | sort > new_all2.txt
-echo "--- 仍缺失（应只有 .github/workflows/flutter-ci.yml 这一条）---"
-comm -23 /tmp/up_all.txt /tmp/new_all2.txt
-echo "--- 多出（首次建仓应为空；更新流程应只有 docs/SELF-BUILD-CN.md）---"
-comm -13 /tmp/up_all.txt /tmp/new_all2.txt
-
-# hbb_common 内联文件数核对
-echo "上游 submodule: $(wc -l < /tmp/up_sub.txt)  实际暂存: $(git diff --cached --name-only | grep -c '^libs/hbb_common/')"
-# 两个数字必须相等（1.5.3 时都是 33）
-```
-
-> 注：上面第 4 行已经把 `.gitmodules` 和 `libs/hbb_common` 这个 gitlink 条目从上游清单里过滤掉了，所以「仍缺失」里**不应该**再出现它们。
-
-### 5.5 推送后核对远端
-
-```bash
-R=<GH_OWNER>/<REPO>
-# WT = 你实际推送的那个工作树：5.2 流程是 /tmp/rd/build，5.3 流程是克隆出来的 work/
-WT=/tmp/rd/build
-
-# 逐个补丁文件与本地比对
-for f in libs/hbb_common/src/config.rs libs/hbb_common/src/websocket.rs src/common.rs .github/workflows/flutter-build.yml .github/workflows/flutter-nightly.yml .github/workflows/flutter-tag.yml; do
-  printf "%-50s " "$f"
-  gh api "/repos/$R/contents/$f?ref=master" --jq '.content' | base64 -d \
-    | diff -q - "$WT/$f" >/dev/null && echo "OK" || echo "MISMATCH"
-done
-# 6 个必须全部 OK
-
-# 确认删除生效
-for f in .gitmodules .github/workflows/flutter-ci.yml; do
-  printf "%-50s " "$f"
-  gh api "/repos/$R/contents/$f?ref=master" 2>&1 | grep -q "Not Found" && echo "已删除" || echo "仍存在"
-done
-# 2 个必须都是「已删除」
-
-# 确认 hbb_common 是普通目录不是 submodule
-gh api "/repos/$R/contents/libs/hbb_common?ref=master" --jq 'if type=="array" then "dir OK" else "仍是 submodule" end'
-# 必须输出 dir OK
-
-# 确认 4 处容器 env 都到位（工作流级 1 处带引号 + 容器级 4 处不带引号）
-gh api "/repos/$R/contents/.github/workflows/flutter-build.yml?ref=master" --jq '.content' | base64 -d > /tmp/fb.yml
-echo "工作流级(应1): $(grep -c 'RENDEZVOUS_SERVER: "\${{ secrets.RENDEZVOUS_SERVER }}"' /tmp/fb.yml)"
-echo "容器级(应4):   $(grep -c 'RENDEZVOUS_SERVER: \${{ secrets.RENDEZVOUS_SERVER }}$' /tmp/fb.yml)"
-```
-
----
-
-## 6. 触发构建与监控
-
-```bash
-R=<GH_OWNER>/<REPO>
-
-# 触发
-gh workflow run "Flutter Nightly Build" -R $R --ref master
-
-# 取 run id
-sleep 20
-RID=$(gh run list -R $R --workflow "Flutter Nightly Build" --limit 1 --json databaseId --jq '.[0].databaseId')
-
-# ⚠️ 立刻确认 job 被创建了（防补丁 ⑧ 缺失导致的 startup_failure）
-gh api "/repos/$R/actions/runs/$RID" --jq '{status:.status,conclusion:(.conclusion//"-")}'
-gh api "/repos/$R/actions/runs/$RID/jobs?per_page=100" --jq '.total_count'
-# conclusion 若是 startup_failure 且 total_count 为 0 → 检查补丁 ⑧ 是否漏了
-```
-
-监控（约 85 分钟，暖缓存）：
-
-```bash
-gh api "/repos/$R/actions/runs/$RID/jobs?per_page=100" \
-  --jq '[.jobs[]|.conclusion // .status]|group_by(.)|map("\(.[0])=\(length)")|join("  ")'
-```
-
-**正常形态：29 job = 27 success + 2 skipped**
-- `build-rustdesk-web` skipped（它自己写着 `if: False`）
-- `publish-signed-update-metadata` skipped 或不创建（`if` 含 `github.repository == 'rustdesk/rustdesk'`）
-
-也可用 `flutter-tag.yml`：推 tag 触发，例如 `git tag <ver>-1 && git push origin <ver>-1`。
-⚠️ tag 正则是 `'v?[0-9]+.[0-9]+.[0-9]+(-[0-9]+)?'`，**`-` 后面必须是数字**：`1.5.3-1` 匹配，`1.5.3-custom` **不匹配**。
-
----
-
-## 7. 验证产物（必做，构建全绿 ≠ 产物正确）
-
-> **上次踩过的最贵的坑**：构建 27 个 job 全绿，但 Linux 全部产物烧的是官方服务器（补丁 ⑥ 缺失）。**构建成功不代表产物正确。**
-
-### 7.0 分级验证策略：不是每次都要下载全部安装包
-
-| 级别 | 何时用 | 做什么 | 成本 |
-|---|---|---|---|
-| **T0 零下载** | 补丁未变、只是重跑 | 3.0 锚点自检 + 构建全绿 + `gh secret list` 确认 3 个 Secret 在位 | 0 |
-| **T1 单平台** | **常规推荐** | 只下 Linux `.deb`（最好解析）验一遍烧入值 | 24MB |
-| **T2 全平台** | 首次搭建 / 改过任何补丁 / 上游大版本跳跃 | 四平台全验 + macOS 签名校验 | ~150MB |
-
-**为什么 T1 通常够**：4 处源码补丁是**全平台共用**的同一份代码，`option_env!` 是编译期确定的。只要有一个平台的二进制里值正确，就说明补丁本身生效了。
-
-**但 T1 不足以覆盖的两类问题**（这正是上次踩的坑）：
-- **平台特有的传递断链**：补丁 ⑥ 对应的容器 env 问题就是 Linux 独有，其他三个平台全对。所以**改过补丁 ⑥ 之后必须验 Linux**。
-- **打包环节的问题**：补丁 ⑦ 对应的签名封印问题是 macOS 独有，二进制内容完全正确但包装坏了。所以**改过补丁 ⑦ 之后必须验 macOS 签名**。
-
-**结论**：补丁不变 → T1；补丁有变 → 变动涉及哪个平台就加验哪个；首次或大版本 → T2。
-
-### 7.0.1 可选增强：把验证搬进 CI，彻底免掉下载
-
-在每个平台的构建 job 末尾加一步自检，值没烧进去就让 job 直接失败。**只校验公钥**——它 44 字符，在四个平台的二进制里都是连续存储（已实测：Windows `librustdesk.dll`、Linux/Android `librustdesk.so`、macOS `liblibrustdesk.dylib` 各 1 次命中），不像域名在 macOS 上会被拆成 `movabs` 立即数。
-
-```yaml
-      - name: Verify custom server is baked in
-        if: env.UPLOAD_ARTIFACT == 'true'
-        env:
-          BIN: <该平台的 librustdesk.so / .dll / .dylib 路径>
-        run: |
-          if [ -z "$RS_PUB_KEY" ]; then
-            echo "::error::RS_PUB_KEY secret 为空，产物会连官方服务器"; exit 1
-          fi
-          if ! strings -a "$BIN" | grep -qF "$RS_PUB_KEY"; then
-            echo "::error::烧入的公钥不在 $BIN 里"; exit 1
-          fi
-          echo "OK 公钥已烧入"
-```
-
-Secret 值在日志里会被 GitHub 自动打码，`grep -qF` 也不输出内容，所以不会泄露。
-
-加了这一步之后 T0 就够了——构建绿即产物正确。**代价是需要改 4~6 个 job，且要跑一轮构建验证这步本身没写错。** 本次未实施，留作后续优化。
-
-### 7.1 下载（必须断点续传 + digest 校验）
-
-```bash
-R=<GH_OWNER>/<REPO>
-# 取权威 size 和 digest
-gh api "/repos/$R/releases/tags/nightly" --jq '.assets[]|{name:.name,size:.size,digest:.digest}'
-
-# 断点续传下载（单线程！不要并发写同一文件）
-F=rustdesk-<ver>-x86_64.deb; EXPECT=<上面查到的size>
-for i in $(seq 1 10); do
-  [ "$(wc -c < "$F" 2>/dev/null || echo 0)" -ge "$EXPECT" ] && break
-  curl -sL -C - -o "$F" "https://github.com/$R/releases/download/nightly/$F"
-done
-# 校验（sha256sum=Linux，shasum=macOS，两者取其一）
-(sha256sum "$F" 2>/dev/null || shasum -a 256 "$F") | awk '{print $1}'
-# 必须与上面 digest 字段去掉 "sha256:" 前缀后完全一致
-```
-
-> **可移植性注意**：`wc -c < file` 在 macOS 和 Linux 都可用；不要用 `stat -f%z`（BSD 专用，Linux 报 `illegal option -- c`）或 `stat -c%s`（GNU 专用，macOS 报错）。同理校验和用上面的 `sha256sum || shasum -a 256` 兜底写法。
-
-⚠️ `gh release download` 和 `gh api .../zip` 在大文件上实测会截断，**不要依赖它们**，用上面的 curl 续传。
-
-### 7.2 通用判据
-
-| 字符串 | 期望命中 |
+| 平台 | 解包与核心文件 |
 |---|---|
-| 你的域名 | ≥1 |
-| 你的公钥（44 字符） | 1 |
-| `https://<域名>` | ≥1 |
-| `OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=`（官方公钥） | **0** |
-| `admin.rustdesk.com` | **0** |
-| `rs-ny.rustdesk.com` | 1–2（**正常**，末级兜底常量，故意保留） |
+| Linux deb | ar 提取、解开 data.tar.*；常见 usr/share/rustdesk/lib/librustdesk.so，不是小启动器 |
+| Android APK | ZIP 内 lib/arm64-v8a/librustdesk.so；其他 ABI 路径不同 |
+| Windows | 安装后/未打包 artifact 内 librustdesk.dll；对压缩 exe/MSI strings 不足以核验 |
+| macOS DMG | app 的 Contents/Frameworks/liblibrustdesk.dylib，不是小主程序 |
 
-### 7.3 Linux
+参考 Windows artifact 名为 rustdesk-unsigned-windows-x86_64，先核本次列表，不套历史 ID：
 
 ```bash
-mkdir ex && cd ex && ar x ../rustdesk-*-x86_64.deb && tar xf data.tar.*
-B=usr/share/rustdesk/lib/librustdesk.so       # 约 56MB，这才是主体
-strings -a "$B" | grep -c "<域名>"
+gh run download "$RID" --repo "$R" \
+  --name rustdesk-unsigned-windows-x86_64 --dir "$ROOT/windows-artifact"
 ```
-⚠️ `usr/share/rustdesk/rustdesk` 只有 44KB，是启动器，**在它上面 strings 什么都搜不到**。
 
-### 7.4 Android
+### 7.4 macOS 最终签名检查
+
+在 Mac/Mac CI 执行，APP 指向最终 DMG 内或安装后的 app，不是重签前中间目录。逐条执行并记录退出码；spctl 可能非零，不把它和 seal 校验混为一谈：
 
 ```bash
-unzip -o -q rustdesk-*-aarch64.apk 'lib/*' -d ax
-strings -a ax/lib/arm64-v8a/librustdesk.so | grep -c "<域名>"
+APP='/absolute/path/to/RustDesk.app'
+codesign --verify --deep --strict --verbose=2 "$APP"
+codesign -dv --verbose=4 "$APP"
+codesign -dv --verbose=4 "$APP/Contents/MacOS/service"
+codesign -d --entitlements :- "$APP"
+spctl --assess --type execute --verbose=4 "$APP"
 ```
 
-### 7.5 Windows
+严格 seal 应通过；参考 ad-hoc 分支保留 runtime 与 Release entitlements：app-sandbox=false、allow-jit=true、device.audio-input=true、network.client=true。新版本按自己的 entitlements 核，不盲删项。
 
-Release 里的 `.exe` 是自解压包、`.msi` 内含压缩 CAB（`MSCF` 魔数），**直接 strings 连官方默认值都搜不到**。必须取未打包的 artifact：
+spctl 是另一层策略检查，未公证 ad-hoc app 可能被拒；seal 通过不代表 Gatekeeper 接受，被拒也不等于下载损坏。运行、音频、屏幕录制、辅助功能授权需另验。
 
-```bash
-AID=$(gh api "/repos/$R/actions/runs/$RID/artifacts?per_page=100" \
-      --jq '.artifacts[]|select(.name=="rustdesk-unsigned-windows-x86_64")|.id')
-gh api "/repos/$R/actions/artifacts/$AID/zip" > win.zip
-unzip -q win.zip -d winx
-strings -a winx/librustdesk.dll | grep -c "<域名>"
-```
+## 8. 安装与运行验收
 
-### 7.6 macOS（有两个陷阱）
+### 8.1 选对架构
 
-> 本节全部命令（`hdiutil` / `codesign` / `plutil` / `spctl`）**只能在 macOS 上跑**。若执行机是 Linux，跳过本节，改为在交付时让用户自行执行第 8 节的 macOS 命令，或改用一台 Mac 做这一步验证。
+用实际 Release 名称，下面只是参考规则：
 
-```bash
-hdiutil attach -nobrowse -readonly rustdesk-*-aarch64.dmg
-V=/Volumes/<卷名>          # ⚠️ 卷名是 rustdesk-<ver>-<arch>，不是 RustDesk
-B="$V/RustDesk.app/Contents/Frameworks/liblibrustdesk.dylib"
-
-# 陷阱 1：主体是 dylib，不是 Contents/MacOS/RustDesk（那个只有 148KB）
-strings -a "$B" | grep -c "<公钥>"        # 44 字符，能直接搜到
-
-# 陷阱 2：域名可能搜不到完整串！x86_64/arm64 codegen 会把短字符串拆成 8 字节 movabs 立即数
-#         内联进指令流，不放 .rodata。用分片搜：
-strings -a "$B" | grep -o "[a-z:/._0-9-]*<域名片段>[a-z:/._0-9-]*" | sort -u
-```
-
-分片输出的**邻域符号还能告诉你补丁是否生效**（比数命中次数可靠得多）。上次实测：
-```
-:21114allow-https-21114https://<域名>       ← src/common.rs 的 get_api_server_ 补丁生效
-api-serverhttps://<域名>websocket-port       ← websocket.rs 的 check_ws 补丁生效
-rustdesk.<域名>:21116                        ← PROD_RENDEZVOUS_SERVER 生效
-```
-
-**签名校验（必做，防补丁 ⑦ 回归）：**
-```bash
-codesign --verify --deep --strict --verbose=2 "$V/RustDesk.app"
-# 必须输出：valid on disk  +  satisfies its Designated Requirement
-# 若报 "a sealed resource is missing or invalid" 且附 "file added: .../Contents/MacOS/service"
-#   → 补丁 ⑦ 没生效
-
-codesign -dv "$V/RustDesk.app" 2>&1 | grep flags
-# 期望 flags=0x10002(adhoc,runtime)   ← runtime 标志应保留
-codesign -dv "$V/RustDesk.app/Contents/MacOS/service" 2>&1 | grep flags
-# 期望 flags=0x10002(adhoc,runtime)   ← service 应已被封印
-codesign -d --entitlements :- "$V/RustDesk.app" | plutil -p -
-# 期望 4 项：app-sandbox=false, allow-jit=true, audio-input=true, network.client=true
-
-hdiutil detach "$V"
-```
-
-`spctl -a -vvv -t install` 返回 `rejected` 是**预期的**（无公证），不影响使用。
-
----
-
-## 8. 交付给用户时必说的安装注意事项
-
-### macOS
-补丁 ⑦ 生效后 dmg 里的 app 签名是好的，但**仍未公证**，所以：
-
-**推荐用终端 `cp` 安装**（实测**不会**带上 `com.apple.quarantine`）：
-```bash
-hdiutil attach ~/Downloads/rustdesk-<ver>-aarch64.dmg
-cp -R "/Volumes/rustdesk-<ver>-aarch64/RustDesk.app" /Applications/
-hdiutil detach "/Volumes/rustdesk-<ver>-aarch64"
-open /Applications/RustDesk.app
-```
-
-**若在访达里拖的**（隔离属性会跟过去），补一条：
-```bash
-xattr -cr /Applications/RustDesk.app
-```
-
-**若拿到的是没打补丁 ⑦ 的旧 dmg**（签名已坏，`xattr` 无效），本地急救：
-```bash
-codesign --force --deep --sign - /Applications/RustDesk.app
-```
-副作用：不带 `--entitlements` 会丢 entitlements 和 runtime 标志（`flags` 变 `0x2(adhoc)`）。对非沙箱 ad-hoc 应用无害。要完整保留就下载上游脚本：
-```bash
-curl -sL -o /tmp/sign.sh https://raw.githubusercontent.com/<GH_OWNER>/<REPO>/master/.github/scripts/sign-macos-app.sh
-curl -sL -o /tmp/rd.plist https://raw.githubusercontent.com/<GH_OWNER>/<REPO>/master/flutter/macos/Runner/Release.entitlements
-bash /tmp/sign.sh /Applications/RustDesk.app - /tmp/rd.plist
-```
-
-彻底免掉这些步骤需要 Apple Developer 账号（$99/年）+ 三个 Secret：`MACOS_P12_BASE64`、`MACOS_P12_PASSWORD`、`MACOS_CODESIGN_IDENTITY`。
-
-### Windows
-未签名 → SmartScreen 弹「Windows 已保护你的电脑」→ 点「更多信息 → 仍要运行」。
-`.exe` 是自解压便携版，运行后可在界面内点「安装」；要静默部署/组策略用 `.msi`。
-
-### Android
-APK 用 Flutter 调试密钥签名（`CN=Android Debug, O=Android, C=US`），**可正常安装**，但：
-- 与官方版签名不一致，**必须先卸载已有的 RustDesk**，否则报「应用未安装」
-- 需允许「安装未知来源应用」
-
-校验签名：
-```bash
-unzip -p rustdesk-*.apk META-INF/CERT.RSA > /tmp/c.rsa
-openssl pkcs7 -inform DER -in /tmp/c.rsa -print_certs -noout
-```
-
-### 该下哪个文件
-
-| 设备 | 文件 |
+| 设备 | 常见选择 |
 |---|---|
-| Windows x64 | `rustdesk-<ver>-x86_64.exe`（或 `.msi`） |
-| Windows ARM | `rustdesk-<ver>-aarch64.exe` |
-| macOS Apple 芯片 | `rustdesk-<ver>-aarch64.dmg`（`uname -m` = `arm64`） |
-| macOS Intel | `rustdesk-<ver>-x86_64.dmg`（`uname -m` = `x86_64`） |
-| Android arm64 | `rustdesk-<ver>-aarch64.apk` |
-| Linux x64 | `rustdesk-<ver>-x86_64.deb` / `.rpm` / `.AppImage` |
+| Windows x64 | rustdesk-版本-x86_64.exe 或 .msi |
+| Windows ARM64 | rustdesk-版本-aarch64.exe |
+| Mac Apple 芯片 | rustdesk-版本-aarch64.dmg，uname -m 常为 arm64 |
+| Mac Intel | rustdesk-版本-x86_64.dmg |
+| Android arm64 | rustdesk-版本-aarch64.apk，常见新款手机用此 ABI |
+| Linux x64 | 对应发行版 .deb/.rpm/.AppImage |
 
-**不要下**：`*-sciter.*`（旧版 UI）、`x86_64.apk`（模拟器）、`armv7.apk`（32 位）、`universal.apk`（75MB，能用但体积近 3 倍）、`unsigned.tar.gz`（官方签名流水线中间产物）。
+sciter 是旧 UI，unsigned.tar.gz 等通常为中间产物，不作安装包。universal APK 可用但较大；armv7/x86_64 APK 并非所有设备适用。
 
-**交付后建议删掉 Release 和 Artifacts**（公开仓产物任何人可下载）。
+### 8.2 安装安全注意
 
----
+- Windows 未可信签名可能遇 SmartScreen；先核来源/哈希，企业策略可能禁止运行，不要求关闭系统防护。exe/MSI 行为以当前版本为准。
+- Android 覆盖安装要求签名兼容。证书不匹配等具体问题才考虑备份后卸载，不一律卸载而丢配置。未来稳定升级保管同一正式 keystore。
+- macOS 正常替换安装，不把 cp -R 当作必定去 quarantine，也不合并复制进旧 app 留陈旧资源。先验 seal；坏 seal 优先重打包，不随手 codesign --deep。
+- 来源已核实、seal 正确但被 Gatekeeper 拦截时，按系统允许的隐私与安全性/仍要打开等用户授权方式处理；企业设备可能不允许例外。不全局禁用 Gatekeeper，不自动清全部扩展属性。quarantine、provenance、签名、公证不同。
+- 确需本地重签时保留 entitlements、runtime、嵌套顺序再验；单行重签丢权限不能称无害。
 
-## 9. 验收：干净测试（唯一可靠的方式）
+### 8.3 实际优先级与旧配置
 
-> ⚠️ **覆盖安装测不出烧入是否生效。** 本地配置选项的优先级**高于**烧入值，旧配置会盖掉一切。上次因为覆盖安装浪费了一整轮排查。
+参考版本：
 
-### 9.1 运行时优先级（排查"烧入了却不生效"时先看这个）
+- ID：Windows 文件名 → custom-rendezvous-server 选项 → 内置 PROD → 保存的 rendezvous_server → 列表默认。按空值解析，不是连不上自动换列表。
+- API 内层：Windows 文件名 API → 调用者 API → 编译期 API → 自有 ID 推导 → 官方 API；外层另有禁注册/URL 处理。
+- Key：Windows 文件名 → 本地/服务进程选项 → 编译期 RS_PUB_KEY。非法 Base64 的 get_rs_pk 返回 None，不自动官方公钥重试。
+- Relay：显式选项 → hbbs 下发 → ID 端口加 1；异主机靠正确下发/配置，不靠推导。
+- Config::get_option：overwrite settings → Config2 options → default settings，不只是用户 TOML。
 
-`get_rendezvous_server()` — `libs/hbb_common/src/config.rs`
-```
-1. EXE_RENDEZVOUS_SERVER              ← Windows exe 文件名
-2. option "custom-rendezvous-server"  ← RustDesk.toml，会盖掉烧入值
-3. PROD_RENDEZVOUS_SERVER             ★ 烧入点
-4. CONFIG2.rendezvous_server
-5. RENDEZVOUS_SERVERS 常量
-```
+网络选项由 Config2 保存到 **RustDesk2.toml**；RustDesk.toml 是另一配置，包含身份等重要状态。不要为清网络而删除它。
 
-`get_api_server_()` — `src/common.rs`
-```
-1. option "api-server"                ← 会盖掉烧入值
-2. option_env!("API_SERVER")          ★ 烧入点
-3. 从 custom-rendezvous-server 推导 http://<host>:21114
-4. "https://admin.rustdesk.com"
-```
+普通桌面用户目录参考：Windows `%APPDATA%\RustDesk\config\RustDesk2.toml`，Linux `~/.config/RustDesk/RustDesk2.toml`，macOS `~/Library/Preferences/RustDesk/RustDesk2.toml`。服务可能用不同账号/路径，Windows 有 LocalService 转换；APP_NAME/ORG 变化也改变路径。以实际进程、权限、日志为准。
 
-`get_key()` — `src/common.rs`
-```
-1. Windows exe 文件名
-2. option "key"                       ← 会盖掉烧入值
-3. RS_PUB_KEY 常量                    ★ 烧入点
-```
+### 8.4 验收步骤
 
-`get_relay_server()` — `src/rendezvous_mediator.rs`
-```
-1. option "relay-server"
-2. hbbs 下发
-3. increase_port(ID服务器, +1)        ← 21116 → 21117
-```
+优先用没有旧服务/配置的 VM 或设备；换普通用户不保证系统后台服务也隔离。
 
-### 9.2 测试步骤（Windows 为例）
+1. 安装对应平台/架构新包，不填服务器字段，观察是否接入用户服务器。
+2. 从日志/服务端记录核实际 ID/API 端点；字段空/非空不单独证明内置值生效。
+3. 服务端支持 WebSocket 时分别关闭/开启后接入，API 字段为空，覆盖编译期协议补丁。
+4. 登录 API、设备注册/管理、实际远程控制；需中继时测 relay，不能只看就绪。
+5. 核平台权限/功能，尤其 macOS 屏幕录制、辅助功能、音频需求，记录未测项。
+6. 旧设备先备份，只处理相关网络选项，不删身份、私钥、永久密码、全部配置；GUI/服务不同步先查 IPC/服务配置。
 
-```
-1. 退出 RustDesk，任务管理器确认无 rustdesk.exe
-2. 备份并删除 %APPDATA%\RustDesk\config\RustDesk.toml
-3. 安装新包
-4. 启动后什么都不要填，检查：
-   - 左下角 = 「就绪」
-   - 设置 → 网络 四个字段全空（全空才说明值来自烧入）
-   - 「使用 WebSocket」重新打开 ← 删配置会一起清掉它（默认关闭），
-     而这条路径正是补丁 ③ 覆盖的，必须测到
-```
+流水线成功、静态值存在、seal 有效不等于端到端验收完成。
 
-配置文件位置（`Config::path()` 走 `directories_next::ProjectDirs::from("", org, "RustDesk").config_dir()`）：
-- Windows `%APPDATA%\RustDesk\config\RustDesk.toml`
-- Linux `~/.config/RustDesk/RustDesk.toml`
-- macOS `~/Library/Preferences/RustDesk/config/RustDesk.toml`
+## 9. 故障定位：先证据后结论
 
-**排查时优先要日志**：`%APPDATA%\RustDesk\log\`，里面记录实际连接的服务器地址和错误原因，比猜有用得多。
+| 现象 | 先检查什么 |
+|---|---|
+| startup_failure/零 job | caller/callee 权限、语法、政策、实际错误，不仅凭零 job 定性 |
+| Linux 默认值错，其他平台正常 | 编译容器变量传播，参考 action 需 with.env |
+| API 空且开 WebSocket 不接入，填同 HTTPS API 恢复 | check_ws 编译期 API、实际 ws/wss URL、升级路由/端口 |
+| Mac 提示损坏 | size/digest、严格 seal、service、quarantine、Gatekeeper，不只靠提示 |
+| 个别旧设备连旧服务器 | 本地/服务/overwrite/Windows 文件名覆盖，不只清 UI |
+| Android 缺图标 | 上游完整文件表/目标索引、gitignore 误吞 |
+| Flatpak apt 404 | 失败 URL、索引刷新、源状态，不武断缓存原因/保证重跑成功 |
+| run 失败但部分包存在 | 分页 jobs、发布依赖、更新时间，保留 failure 状态 |
+| 解包失败 | 大小、SHA256、格式，有截断证据才续传 |
+| push 拒绝/认证失败 | gh 权限、helper、远端新提交，不改全局/强推 |
 
----
+不为全绿隐藏失败，不自动批量重跑；重试依据日志与授权。
 
-## 10. 故障速查
+## 10. 每次交付必须说明
 
-| 症状 | 根因 | 查/修 |
-|---|---|---|
-| 触发后 1 秒 `startup_failure`，0 job，无日志 | caller 缺 `permissions: contents: write` | 补丁 ⑧ |
-| 构建全绿但 **Linux** 产物烧官方服务器 | `run-on-arch-action` 容器不继承 workflow env | 补丁 ⑥ |
-| 构建全绿、二进制里值都对，但客户端卡「正在接入 RustDesk 网络...」，**手填相同 API 值就恢复** | 开了 WebSocket，`check_ws()` 绕过 `get_api_server()` 选了 `ws://` | 补丁 ③ |
-| macOS 报「已损毁，移到废纸篓」，`xattr` 无效 | `build.py` 在签名后拷入 `service`，封印损坏 | 补丁 ⑦；急救见 8.macOS |
-| 客户端连的是官方服务器，且**所有平台**都这样 | Secret 没设 / 补丁 ①② 没打 / 锚点失配后盲改 | 跑 3.0 自检 + 7.2 验证 |
-| 只有某台机器不生效，别的机器正常 | 该机 `RustDesk.toml` 有残留选项（优先级高于烧入值） | 9.1 优先级表 + 9.2 干净测试 |
-| Android 构建失败，缺图标 | `.gitignore` 吞掉了已跟踪的 png | 5.4 |
-| `Build flatpak` 失败，`apt` 报 `404 Not Found` | Ubuntu 镜像源下架了容器索引里的包版本，**上游基础设施问题** | 忽略，或重跑一次 |
-| run 结论 `failure` 但所有 job 都 success，且 `gh run rerun --failed` 报 `cannot be retried` | GitHub 侧偶发，部分 job 未展开进 job 图（`publish_unsigned` 等） | 重新触发一次即恢复；不影响安装包 |
-| 下载的文件 `hdiutil` 报「无可装载的文件系统」/ `unzip` 报找不到目录 | 下载被截断 | 7.1 断点续传 + digest 校验 |
-| `gh api` 改工作流文件报 `refusing to allow an OAuth App to create or update workflow` | token 缺 `workflow` scope | `gh auth refresh -h github.com -s repo,workflow`（见 2.1） |
-| `git push` 卡在交互式认证 | `credential.helper` 为空 | 2.2 内联 helper |
+- 上游 tag、是否预发布、主仓库/公共库 commit。
+- 产物仓库、构建 commit、本次 run URL/真实状态；仅确认启动时注明未完成。
+- 设备实际包名/来源，失败或未刷新平台。
+- 已执行检查、静态旁证、待用户运行验收，不写全部保证正确。
+- 手册保留位置，不追加个人参数，不擅自清其他内容。
 
----
-
-## 11. 关键代码位置索引
-
-> ⚠️ **不要依赖行号。** 下表「参考行号」是**本仓库打过补丁后**的 1.5.3 实际行号（不是上游行号——补丁 ①② 让 `config.rs` 位移 +10 行，补丁 ④ 让 `src/common.rs` 位移 +5 行）。上游一更新就全部失效。
-> **定位请用「grep 模式」列**，它对版本漂移免疫。
-
-| 用途 | 文件 | grep 模式 | 参考行号 |
-|---|---|---|---|
-| 服务器优先级链 | `libs/hbb_common/src/config.rs` | `pub fn get_rendezvous_server()` | 1059 |
-| 服务器列表（喂给 mediator，**不补端口**） | 同上 | `pub fn get_rendezvous_servers()` | 1082 |
-| 烧入点 ① PROD | 同上 | `PROD_RENDEZVOUS_SERVER: RwLock<String>` | 69 |
-| 烧入点 ② 公钥 | 同上 | `pub const RS_PUB_KEY` | 124 |
-| 末级兜底常量（**不要改**） | 同上 | `pub const RENDEZVOUS_SERVERS` | 122 |
-| 端口常量 21116/21117/21118/21119 | 同上 | `pub const RENDEZVOUS_PORT` | 129 |
-| WebSocket 总闸 | 同上 | `pub fn use_ws()` | 2948 |
-| 选项转 bool（`allow-*` → `value=="Y"`，默认关） | 同上 | `pub fn option2bool` | 2934 |
-| API 解析（外层，含 `:21114` 剥离逻辑） | `src/common.rs` | `pub fn get_api_server(` | 1270 |
-| API 解析（内层，烧入点 ④ 在此） | 同上 | `fn get_api_server_(` | 1287 |
-| 烧入点 ④ 插入位置 | 同上 | `let s0 = get_custom_rendezvous_server(custom);` | 1302 |
-| API 推导用的 custom server | 同上 | `pub fn get_custom_rendezvous_server` | 1253 |
-| Key 解析（烧入点 ② 的消费方） | 同上 | `pub async fn get_key` | 2163 |
-| 审计服务器（走 `get_api_server`，无需改） | 同上 | `pub fn get_audit_server` | 1378 |
-| 握手验签 | 同上 | `pub fn decode_id_pk_dtls` | 2433 |
-| custom.txt 验签（自建用不了） | 同上 | `pub fn read_custom_client` | 2612 |
-| 握手用公钥 | `src/client.rs` | `async fn secure_connection` | 1655 |
-| WebSocket 端点转换（`:471` 有 `if !use_ws() return`） | `libs/hbb_common/src/websocket.rs` | `pub fn check_ws` | 470 |
-| 烧入点 ③ ws/wss 判定 | 同上 | `let api_server = Config::get_option("api-server");` | 524 |
-| WebSocket 端口判定 | 同上 | `fn websocket_port` | 547 |
-| 自有服务器白名单（**含 PROD**，这是烧 PROD 而非常量的理由之一） | 同上 | `let own_servers = \[` | 553 |
-| 端口 ±N | `libs/hbb_common/src/socket_client.rs` | `pub fn increase_port` | 31 |
-| 补默认端口（有 `contains(':')` 保护，无双重端口风险） | 同上 | `pub fn check_port` | 16 |
-| 连接目标解析（`check_ws` 的生产调用点） | 同上 | `let target_str = check_ws` | 140 |
-| 中继解析（第 3 级兜底 = ID 端口 +1） | `src/rendezvous_mediator.rs` | `fn get_relay_server` | 1367 |
-| mediator 启动 | 同上 | `pub async fn start_all` | 312 |
-| 配置改动触发 mediator 重启 | `src/ipc.rs` | `pub struct CheckIfRestart` | 795 |
-| └ 监听 api-server 变化 | 同上 | `self.api_server != Config::get_option` | 834 |
-| API 下发黑名单（保护烧入值不被服务端覆盖） | `src/hbbs_http/sync.rs` | `BLOCKED_CONFIG_OPTIONS` | 295 |
-| exe 文件名解析（仅 Windows，`host=` 分支不验签） | `src/custom_server.rs` | `pub fn get_custom_server_from_string` | 44 |
-| **破坏 macOS 签名的那行** | `build.py` | `cp -rf ../target/release/service` | 949 |
-| macOS 重签脚本（补丁 ⑦ 复用它） | `.github/scripts/sign-macos-app.sh` | — | — |
-| macOS 签名步骤的跳过条件 | `.github/workflows/flutter-build.yml` | `MACOS_P12_BASE64 != null` | — |
-| `SIGN_BASE_URL` 的 `-2` 技巧（**不要设这个 Secret**） | 同上 | `SIGN_BASE_URL: ` | 63 |
-| 4 处容器构建（补丁 ⑥） | 同上 | `uses: rustdesk-org/run-on-arch-action` | 2048/2377/2676/2955 |
-| 状态提示「正在接入 RustDesk 网络...」 | `src/lang/cn.rs` | `connecting_status` | 10 |
-| └ 由 `status_num==0` 驱动 | `flutter/lib/desktop/pages/connection_page.dart` | `SvcStatus.connecting;` | 175 |
-
-**关于最后两行**：`status_num` 来自服务进程的 `OnlineStatus`（`src/ui_interface.rs` 的 `UI_STATUS`），反映的是 **ID 服务器连通状态，不是 API 状态**。所以 API 配置错误也可能表现成这个提示——排查时不要被字面意思带偏（补丁 ③ 对应的 WebSocket 问题就是这样：明明是 API 层的毛病，却显示成 ID 层连不上）。
-
-一次性定位全部（复制即用）：
-
-```bash
-cd <仓库工作树>
-for spec in \
-  "libs/hbb_common/src/config.rs|pub fn get_rendezvous_server()" \
-  "libs/hbb_common/src/config.rs|pub fn get_rendezvous_servers()" \
-  "libs/hbb_common/src/config.rs|pub const RENDEZVOUS_SERVERS" \
-  "libs/hbb_common/src/config.rs|pub fn use_ws()" \
-  "libs/hbb_common/src/config.rs|pub fn option2bool" \
-  "libs/hbb_common/src/websocket.rs|pub fn check_ws" \
-  "libs/hbb_common/src/websocket.rs|fn websocket_port" \
-  "libs/hbb_common/src/socket_client.rs|pub fn increase_port" \
-  "libs/hbb_common/src/socket_client.rs|pub fn check_port" \
-  "src/common.rs|pub fn get_api_server(" \
-  "src/common.rs|fn get_api_server_(" \
-  "src/common.rs|pub fn get_custom_rendezvous_server" \
-  "src/common.rs|pub async fn get_key" \
-  "src/common.rs|pub fn read_custom_client" \
-  "src/client.rs|async fn secure_connection" \
-  "src/rendezvous_mediator.rs|fn get_relay_server" \
-  "src/rendezvous_mediator.rs|pub async fn start_all" \
-  "src/ipc.rs|pub struct CheckIfRestart" \
-  "src/hbbs_http/sync.rs|BLOCKED_CONFIG_OPTIONS" \
-  "build.py|cp -rf ../target/release/service" ; do
-  F="${spec%%|*}"; P="${spec##*|}"
-  printf "  %-46s %-42s L%s\n" "$F" "$P" "$(grep -n "$P" "$F" 2>/dev/null | head -1 | cut -d: -f1)"
-done
-```
-
----
-
-## 12. 上次成果基线（用于对照）
-
-- 上游 `rustdesk/rustdesk` **1.5.3**，commit `95cca3f661f635b3cc85c04935fe8d96d8f432ef`（tag `1.5.3` 与 master HEAD 同一 commit）
-- `hbb_common` pin `fae47e024dd83cef6aaecde0aa7d11731df11649`（= 其 `main` HEAD，无漂移），内联后 33 个文件
-- 产物仓库：一个普通公开仓库（非 fork），默认分支 `master`
-- 有效构建：**29 job = 26 success + 2 skipped + 1 failure**（唯一失败是 flatpak，上游 apt 404，见第 10 节）
-- 上游文件总数 **1134**（用 5.4 的过滤命令，已排除 `.gitmodules` 和 `libs/hbb_common` 这个 gitlink 条目），其中 hbb_common 内联 **33** 个文件
-- 本仓库跟踪 **1134** = 1134 − 1（删 `flutter-ci.yml`）+ 1（加本文档）
-- 四平台烧入值全部验证通过，macOS 签名 `valid on disk` + `satisfies its Designated Requirement`
-- 相对上游共 **9 处改动**（源码 4 + 工作流 5）+ 删 3 文件 + submodule 内联
-
-核对命令（5.4 的清单比对，结果应精确如下）：
-```bash
-# 上游有、仓库无  →  .github/workflows/flutter-ci.yml
-# 仓库有、上游无  →  docs/SELF-BUILD-CN.md
-```
-
-改动面核对：
-```bash
-diff -rq --exclude=.git --exclude=SELF-BUILD-CN.md <上游克隆目录> <仓库工作树>
-# 应精确列出：flutter-build.yml / flutter-nightly.yml / flutter-tag.yml /
-#            libs/hbb_common/src/config.rs / libs/hbb_common/src/websocket.rs / src/common.rs  differ
-#            .gitmodules / .github/workflows/flutter-ci.yml  only in upstream
-```
+历史证据边界：1.5.3 曾分别完成多平台内置值静态检查、WebSocket 源码/分支核对、修复后 Mac seal/entitlements 检查；最后一次全量运行仍有 Flatpak 失败，未完成所有设备最终端到端验收。历史只说明已验证部分，不能保证未来四平台全部通过。
