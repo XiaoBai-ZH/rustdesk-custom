@@ -6,8 +6,16 @@ app_path=$1
 identity=$2
 entitlements=$3
 
+library_validation_key='com\.apple\.security\.cs\.disable-library-validation'
 sign_args=(--force --options runtime --sign "$identity")
-if [[ "$identity" != "-" ]]; then
+if [[ "$identity" == "-" ]]; then
+  # Ad hoc code has no Team ID for validating its bundled Flutter libraries.
+  adhoc_entitlements=$(mktemp "${TMPDIR:-/tmp}/rustdesk-adhoc.XXXXXXXX")
+  trap 'rm -f "$adhoc_entitlements"' EXIT
+  cp "$entitlements" "$adhoc_entitlements"
+  plutil -insert "$library_validation_key" -bool true "$adhoc_entitlements"
+  entitlements=$adhoc_entitlements
+else
   sign_args+=(--timestamp)
 fi
 
@@ -38,5 +46,17 @@ audio_input=$(plutil -extract 'com\.apple\.security\.device\.audio-input' raw - 
   <<<"$actual_entitlements")
 if [[ "$audio_input" != "true" ]]; then
   echo "Missing com.apple.security.device.audio-input entitlement" >&2
+  exit 1
+fi
+
+if [[ "$identity" == "-" ]]; then
+  library_validation=$(plutil -extract "$library_validation_key" raw -expect bool - \
+    <<<"$actual_entitlements")
+  if [[ "$library_validation" != "true" ]]; then
+    echo "Missing library validation exception for ad hoc signing" >&2
+    exit 1
+  fi
+elif plutil -type "$library_validation_key" - <<<"$actual_entitlements" >/dev/null 2>&1; then
+  echo "Unexpected library validation exception in formally signed app" >&2
   exit 1
 fi

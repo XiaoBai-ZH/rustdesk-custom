@@ -1233,6 +1233,14 @@ jobs:
           sed -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
           create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg ./flutter/build/macos/Build/Products/Release/RustDesk.app
 
+      - name: Verify ad hoc macOS DMG
+        if: env.UPLOAD_ARTIFACT == 'true'
+        timeout-minutes: 3
+        shell: bash
+        env:
+          ARCH: ${{ matrix.job.arch }}
+        run: bash .github/scripts/verify-macos-dmg.sh "rustdesk-${VERSION}-${ARCH}.dmg" "$VERSION"
+
       - name: Upload unsigned macOS app
         if: env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -1280,6 +1288,14 @@ jobs:
               mv "rustdesk-${VERSION}.dmg" "rustdesk-${VERSION}-${ARCH}.dmg"
           fi
           test -f "rustdesk-${VERSION}-${ARCH}.dmg"
+
+      - name: Verify final macOS DMG
+        if: env.UPLOAD_ARTIFACT == 'true' && env.MACOS_P12_BASE64 != null
+        timeout-minutes: 3
+        shell: bash
+        env:
+          ARCH: ${{ matrix.job.arch }}
+        run: bash .github/scripts/verify-macos-dmg.sh "rustdesk-${VERSION}-${ARCH}.dmg" "$VERSION"
 
       - name: Upload signed macOS DMG
         if: env.UPLOAD_ARTIFACT == 'true' && env.PUBLISH_UPDATE_METADATA == 'true' && env.MACOS_P12_BASE64 != null
