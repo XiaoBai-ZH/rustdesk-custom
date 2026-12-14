@@ -1259,7 +1259,6 @@ jobs:
           security default-keychain -s rustdesk.keychain
           security unlock-keychain -p ${{ secrets.MACOS_P12_PASSWORD }} rustdesk.keychain
           # start sign the rustdesk.app and dmg
-          rm -rf *.dmg || true
           # the identity secret carries its own shell quoting, so expand it inline like the dmg codesign below
           bash ./.github/scripts/sign-macos-app.sh \
             ./flutter/build/macos/Build/Products/Release/RustDesk.app \
@@ -1276,26 +1275,20 @@ jobs:
           codesign --force --options runtime -s ${{ secrets.MACOS_CODESIGN_IDENTITY }} --deep --strict rustdesk-${{ env.VERSION }}.dmg -vvv
           # notarize the rustdesk-${{ env.VERSION }}.dmg
           rcodesign notary-submit --api-key-path ${{ github.workspace }}/rustdesk.json  --staple rustdesk-${{ env.VERSION }}.dmg
-
-      - name: Rename rustdesk
-        if: env.UPLOAD_ARTIFACT == 'true'
-        shell: bash
-        env:
-          VERSION: ${{ env.VERSION }}
-          ARCH: ${{ matrix.job.arch }}
-        run: |
-          if [ -f "rustdesk-${VERSION}.dmg" ]; then
-              mv "rustdesk-${VERSION}.dmg" "rustdesk-${VERSION}-${ARCH}.dmg"
-          fi
-          test -f "rustdesk-${VERSION}-${ARCH}.dmg"
+          mv "rustdesk-${VERSION}.dmg" "rustdesk-${VERSION}-${{ matrix.job.arch }}.dmg"
 
       - name: Verify final macOS DMG
-        if: env.UPLOAD_ARTIFACT == 'true' && env.MACOS_P12_BASE64 != null
+        if: env.UPLOAD_ARTIFACT == 'true'
         timeout-minutes: 3
         shell: bash
         env:
           ARCH: ${{ matrix.job.arch }}
-        run: bash .github/scripts/verify-macos-dmg.sh "rustdesk-${VERSION}-${ARCH}.dmg" "$VERSION"
+        run: |
+          if [[ -e "rustdesk-${VERSION}.dmg" ]]; then
+            echo "::error::Unexpected DMG without an architecture suffix"
+            exit 1
+          fi
+          bash .github/scripts/verify-macos-dmg.sh "rustdesk-${VERSION}-${ARCH}.dmg" "$VERSION"
 
       - name: Upload signed macOS DMG
         if: env.UPLOAD_ARTIFACT == 'true' && env.PUBLISH_UPDATE_METADATA == 'true' && env.MACOS_P12_BASE64 != null
@@ -1311,8 +1304,8 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
-          files: |
-            rustdesk*-${{ matrix.job.arch }}.dmg
+          fail_on_unmatched_files: true
+          files: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg
 
   publish-signed-update-metadata:
     needs: [build-for-windows-flutter, build-for-windows-sciter, build-for-macOS]
