@@ -40,6 +40,8 @@ jobs:
     steps:
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+        with:
+          msbuild-architecture: ${{ inputs.platform == 'ARM64' && 'arm64' || 'x86' }}
 
       - name: Download the source code
         run: |
@@ -48,6 +50,8 @@ jobs:
       - name: Build the project
         run: |
           cd RustDeskTempTopMostWindow && git checkout ecd8d6a139eee76845ea66423fb739af450fda90
+          # Avoid the C3859/C1076 PCH allocation failure in this small ARM64 project.
+          if ('${{ inputs.platform }}' -eq 'ARM64') { $env:_CL_ = '/Y-' }
           msbuild ${{ env.project_path }} -p:Configuration=${{ inputs.configuration }} -p:Platform=${{ inputs.platform }} /p:TargetVersion=${{ inputs.target_version }}
 
       - name: Archive build artifacts
