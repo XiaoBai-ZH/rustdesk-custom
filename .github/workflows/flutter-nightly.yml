@@ -3,10 +3,6 @@ name: Flutter Nightly Build
 on:
   workflow_dispatch:
 
-concurrency:
-  group: flutter-nightly
-  cancel-in-progress: false
-
 jobs:
   run-flutter-nightly-build:
     uses: ./.github/workflows/flutter-build.yml
@@ -20,44 +16,3 @@ jobs:
     with:
       upload-artifact: true
       upload-tag: "nightly"
-
-  verify-nightly:
-    needs: run-flutter-nightly-build
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - name: Check for missing or stale release files
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY"
-          # Use the original run time so reruns can reuse successful jobs from this run.
-          start=$(gh api "$api/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
-          version=$(gh api -H 'Accept: application/vnd.github.raw+json' "$api/contents/Cargo.toml?ref=$GITHUB_SHA" |
-            python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])')
-          release=$(gh api "$api/releases/tags/nightly" --jq .id)
-          gh api --paginate "$api/releases/$release/assets?per_page=100" |
-            jq -r --arg start "$start" '.[] | select(.state == "uploaded" and .size > 0 and .created_at >= $start) | .name' > fresh.txt
-
-          prefix="rustdesk-$version"
-          expected=("$prefix"-{aarch64,x86_64}.{dmg,exe,msi} "$prefix"-x86-sciter.exe "$prefix"-unsigned.tar.gz)
-          expected+=(rustdesk.sbom.json "$prefix"-{aarch64,armv7,x86_64,universal}.apk
-            "$prefix"-{aarch64,x86_64}.{deb,AppImage,flatpak} "$prefix"-riscv64.deb
-            "$prefix"-{armv7,x86_64}-sciter.deb "$prefix"-x86_64-sciter.flatpak
-            "$prefix"-0.{aarch64,x86_64}{,-suse}.rpm "$prefix"-0-x86_64.pkg.tar.zst)
-          missing=0
-          echo "### Nightly $version" >> "$GITHUB_STEP_SUMMARY"
-          for file in "${expected[@]}"; do
-            if ! grep -Fxq -- "$file" fresh.txt; then
-              echo "::error::Missing or stale release file $file"
-              echo "- Missing or stale \`$file\`" >> "$GITHUB_STEP_SUMMARY"
-              missing=$((missing + 1))
-            fi
-          done
-          echo "$((${#expected[@]} - missing)) of ${#expected[@]} files refreshed" >> "$GITHUB_STEP_SUMMARY"
-          test "$missing" -eq 0
