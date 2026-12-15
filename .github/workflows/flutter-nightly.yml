@@ -2,11 +2,6 @@ name: Flutter Nightly Build
 
 on:
   workflow_dispatch:
-    inputs:
-      desktop-only:
-        description: "Rebuild only Windows, macOS and the combined unsigned archive"
-        type: boolean
-        default: false
 
 concurrency:
   group: flutter-nightly
@@ -24,7 +19,6 @@ jobs:
     secrets: inherit
     with:
       upload-artifact: true
-      desktop-only: ${{ inputs.desktop-only }}
       upload-tag: "nightly"
 
   verify-nightly:
@@ -39,7 +33,6 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          DESKTOP_ONLY: ${{ inputs.desktop-only }}
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY"
@@ -53,12 +46,10 @@ jobs:
 
           prefix="rustdesk-$version"
           expected=("$prefix"-{aarch64,x86_64}.{dmg,exe,msi} "$prefix"-x86-sciter.exe "$prefix"-unsigned.tar.gz)
-          if [[ "$DESKTOP_ONLY" != true ]]; then
-            expected+=(rustdesk.sbom.json "$prefix"-{aarch64,armv7,x86_64,universal}.apk
-              "$prefix"-{aarch64,x86_64}.{deb,AppImage,flatpak} "$prefix"-riscv64.deb
-              "$prefix"-{armv7,x86_64}-sciter.deb "$prefix"-x86_64-sciter.flatpak
-              "$prefix"-0.{aarch64,x86_64}{,-suse}.rpm "$prefix"-0-x86_64.pkg.tar.zst)
-          fi
+          expected+=(rustdesk.sbom.json "$prefix"-{aarch64,armv7,x86_64,universal}.apk
+            "$prefix"-{aarch64,x86_64}.{deb,AppImage,flatpak} "$prefix"-riscv64.deb
+            "$prefix"-{armv7,x86_64}-sciter.deb "$prefix"-x86_64-sciter.flatpak
+            "$prefix"-0.{aarch64,x86_64}{,-suse}.rpm "$prefix"-0-x86_64.pkg.tar.zst)
           missing=0
           echo "### Nightly $version" >> "$GITHUB_STEP_SUMMARY"
           for file in "${expected[@]}"; do
